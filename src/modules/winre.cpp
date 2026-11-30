@@ -1270,7 +1270,13 @@ void JobBuildWinPE(Ctx& c, const std::string& destIn, int baseMode, const std::s
     // Причина: «авторские» и новые образы бывают сжаты LZMS (recovery/solid, как ESD) — такой образ DISM подключает,
     // но драйвер wimmount не отдаёт из него файлы (0x780), а обслуживание DISM падает с 0xC1510114
     // («образ необходимо подключить повторно»). После перепаковки образ правится как обычный.
-    {
+    if (baseWinre) {
+        // winre.wim — без перепаковки, как в «WinRE + WinRepair» (она загружается): после перепаковки DISM этого ПК
+        // (старше, чем обновлённый WinRE) образ на одном из компьютеров не загружался — испорченное ядро (0xc0000221)
+        // или STOP 0x21A. Перепаковка нужна только «авторским» образам в сжатии LZMS, а winre.wim к ним не относится.
+        c.info("Копирование winre.wim без перепаковки (" + fmtBytes(wimSz) + ") ...");
+        if (!CopyBig(baseWim, wim, c.cancel)) { c.error("Копирование не удалось/отменено: " + ErrMsg(GetLastError())); cleanBuildDir(); return; }
+    } else {
         int srcIdx = baseMedia ? peIndex : 1;
         c.info(fmt("Извлечение и перепаковка образа №%d в обычное сжатие (LZX) ...", srcIdx));
         ProcResult ex = c.run(fmt("DISM /Export-Image (индекс %d, /Compress:max)", srcIdx),
@@ -1297,7 +1303,14 @@ void JobBuildWinPE(Ctx& c, const std::string& destIn, int baseMode, const std::s
         bool readable = pe == 0;
         SetFileAttributesW(W(probe).c_str(), FILE_ATTRIBUTE_NORMAL);
         DeleteFileW(W(probe).c_str());
-        if (!readable) {
+        if (!readable && baseWinre) {
+            // winre.wim: реестр образа программе не нужен — в образ только ДОБАВЛЯЮТСЯ новые файлы (WinRepair, плитка
+            // в меню WinRE, rstrui), а это подключённый образ разрешает. Распаковка и упаковка заново здесь не нужны
+            // и рискованы: на одном из ПК после них ядро образа не прошло проверку подписи (0xc0000221 при загрузке).
+            // Так же собирается «WinRE + WinRepair», и она загружается.
+            c.info("Подключённый winre.wim закрыт для чтения части файлов (" + ErrMsg(pe) + ") — так у WinRE бывает. "
+                   "Правим подключённый образ: только добавляем новые файлы, без распаковки и упаковки заново.");
+        } else if (!readable) {
             c.warn("Подключённый образ не отдаёт файлы (" + ErrMsg(pe) + ") — правим его другим способом: распаковка в папку, правка, упаковка заново.");
             c.run("DISM /Unmount-Image /Discard", dism + " /Unmount-Image /MountDir:\"" + NoSlash(mnt) + "\" /Discard", 600);
             std::string ap = wrk + "apply\\";
@@ -1429,7 +1442,8 @@ void JobBuildWinPE(Ctx& c, const std::string& destIn, int baseMode, const std::s
     }
 
     // Образ помечается загружаемым — как в оригинальных носителях Microsoft (пересжатия нет, это быстро).
-    {
+    // winre.wim не трогаем: WinRE грузится с RAM-диска и без пометки, а лишний экспорт — та же перепаковка (см. выше).
+    if (!baseWinre) {
         std::string fin = wrk + "boot_final.wim";
         DeleteFileW(W(fin).c_str());
         ProcResult b = c.run("DISM /Export-Image /Bootable", dism + " /Export-Image /SourceImageFile:\"" + wim + "\" /SourceIndex:1 /DestinationImageFile:\"" + fin + "\" /Bootable /ScratchDir:\"" + NoSlash(scr) + "\"", 1200);
@@ -1455,7 +1469,10 @@ void JobBuildWinPE(Ctx& c, const std::string& destIn, int baseMode, const std::s
         mediaOk = CopyOne(c, win + "\\Boot\\EFI\\bootmgfw.efi", dest + "EFI\\Boot\\" + kEfiBootName, true)
                && CopyOne(c, win + "\\Boot\\EFI\\bootmgfw.efi", dest + "EFI\\Microsoft\\Boot\\bootmgfw.efi", true);
         CopyOne(c, win + "\\Boot\\PCAT\\bootmgr", dest + "bootmgr", false);
-        bool sdi = CopyOne(c, win + "\\Boot\\DVD\\EFI\\boot.sdi", dest + "Boot\\boot.sdi", false) && PathExists(dest + "Boot\\boot.sdi");
+        // boot.sdi для winre.wim — тот, что лежит рядом с ним (как в «WinRE + WinRepair»), иначе — из этой Windows
+        std::string sdiNear = Dir(baseWim) + "boot.sdi";
+        bool sdi = baseWinre && PathExists(sdiNear) && CopyOne(c, sdiNear, dest + "Boot\\boot.sdi", false) && PathExists(dest + "Boot\\boot.sdi");
+        if (!sdi) sdi = CopyOne(c, win + "\\Boot\\DVD\\EFI\\boot.sdi", dest + "Boot\\boot.sdi", false) && PathExists(dest + "Boot\\boot.sdi");
         if (!sdi) sdi = CopyOne(c, win + "\\Boot\\DVD\\PCAT\\boot.sdi", dest + "Boot\\boot.sdi", true);
         mediaOk = mediaOk && sdi;
         if (mediaOk) {   // BCD с нуля: {ramdiskoptions} + запись WinPE; копия для BIOS (winload.exe) и для UEFI (winload.efi)

@@ -142,7 +142,7 @@ The "Create a bootable WinPE USB stick with WinRepair…" button ("4 Boot" tab a
 2. Image base — one of three:
 - Windows installation image (ISO, boot.wim, a folder or an installation stick) — no ADK needed;
 - ADK WinPE — a clean minimal image; winpe.wim can be picked manually;
-- this system's winre.wim — with built-in System Restore (rstrui).
+- this system's winre.wim — with built-in System Restore (rstrui). The image is not repacked: it is copied as is, only the program files and the WinRepair tile are added to the mounted image, and boot.sdi is taken from next to winre.wim — the same way as in "WinRE + WinRepair".
 3. Installation image — an .iso or boot.wim file, or a folder/disk with Windows files.
 
 ## ISO image
