@@ -726,8 +726,31 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 } else if (nh->code == TVN_SELCHANGEDW && !E.syncing) {
                     auto* tv = (NMTREEVIEWW*)lp;
                     if (tv->itemNew.hItem) Navigate(ItemPath(tv->itemNew.hItem), true, false);
+                } else if (nh->code == NM_RETURN) {   // клавиатура: Enter в дереве — перейти в список файлов папки
+                    SetFocus(E.list);
+                    return 1;
+                } else if (nh->code == TVN_KEYDOWN && ((NMTVKEYDOWN*)lp)->wVKey == VK_RIGHT) {
+                    // стрелка вправо на папке без вложенных папок — в список файлов (у остальных — как обычно: раскрыть / к подпапке)
+                    HTREEITEM sel = TreeView_GetSelection(E.tree);
+                    if (sel && !TreeView_GetChild(E.tree, sel)) {
+                        TVITEMW it{};
+                        it.mask = TVIF_CHILDREN;
+                        it.hItem = sel;
+                        if (TreeView_GetItem(E.tree, &it) && it.cChildren == 0) SetFocus(E.list);
+                    }
                 }
             } else if (nh->hwndFrom == E.list) {
+                if (nh->code == NM_SETFOCUS) {
+                    // фокус пришёл в список с клавиатуры (Tab, Enter в дереве): сразу видна выбранная строка — первая, если ничего не выбрано
+                    int n = ListView_GetItemCount(E.list);
+                    int fi = ListView_GetNextItem(E.list, -1, LVNI_FOCUSED);
+                    if (n > 0 && ListView_GetSelectedCount(E.list) == 0) {
+                        if (fi < 0) fi = 0;
+                        ListView_SetItemState(E.list, fi, LVIS_FOCUSED | LVIS_SELECTED, LVIS_FOCUSED | LVIS_SELECTED);
+                        ListView_EnsureVisible(E.list, fi, FALSE);
+                    }
+                    return 0;
+                }
                 if (nh->code == NM_DBLCLK || nh->code == LVN_ITEMACTIVATE) { int r = ListView_GetNextItem(E.list, -1, LVNI_SELECTED); if (r >= 0) OpenItem(r); }
                 else if (nh->code == LVN_COLUMNCLICK) {
                     int c = ((NMLISTVIEW*)lp)->iSubItem;

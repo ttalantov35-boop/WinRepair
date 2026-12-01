@@ -34,6 +34,7 @@ The whole program works without a mouse — this matters in WinRE and WinPE on a
 - Arrows on buttons — to the neighbouring button left, right, up or down. In a list, tree, field or drop-down list arrows work as usual.
 - Main window tabs: Left/Right on the tab strip — choose a tab; Enter, Space or Down — go to its buttons; Up from the top row of buttons — back to the tabs.
 - Ctrl+Tab / Ctrl+Shift+Tab — next / previous tab of the main window; Ctrl+1…Ctrl+9 — tab by number.
+- Offline explorer: in the folder tree arrows choose a folder; Tab or Enter — go to the file list on the right (its first row is selected at once); Right arrow on a folder without subfolders — also to the list; Shift+Tab — back to the tree. In the list: Enter — open, Backspace — one level up.
 - Menu key (≣) or Shift+F10 — context menu of a list or button.
 - Esc — close a tool window (if a drop-down list is open, it closes first). Alt+F4 — close any window.
 
