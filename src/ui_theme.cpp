@@ -134,6 +134,8 @@ void DrawButton(const DRAWITEMSTRUCT* d, Cat c, bool hover, HBRUSH underBrush) {
     HDC dc = d->hDC;
     RECT r = d->rcItem;
     bool dis = (d->itemState & ODS_DISABLED) != 0, down = (d->itemState & ODS_SELECTED) != 0;
+    bool focus = (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT);   // фокус с клавиатуры
+    if (focus) hover = true;   // кнопка с фокусом — подсвечена, как под мышью
     COLORREF acc = Accent(c);
     wchar_t buf[512] = {0};
     GetWindowTextW(d->hwndItem, buf, 511);
@@ -208,11 +210,23 @@ void DrawButton(const DRAWITEMSTRUCT* d, Cat c, bool hover, HBRUSH underBrush) {
     if (down) OffsetRect(&tr, 0, 1);
     DrawTextW(dc, buf, -1, &tr, fl);
     SelectObject(dc, of);
-    if ((d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT)) {
-        RECT fr = r;
-        InflateRect(&fr, -S(3), -S(3));
-        DrawFocusRect(dc, &fr);
-    }
+    if (focus) DrawFocusRing(dc, r);
+}
+
+// Хорошо заметное выделение для работы с клавиатуры: толстое янтарное кольцо с тёмной каймой внутри —
+// видно на кнопке любого цвета и на тусклом экране ноутбука (пунктир Windows почти не виден).
+void DrawFocusRing(HDC dc, const RECT& r) {
+    HGDIOBJ obr = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    HPEN outer = CreatePen(PS_INSIDEFRAME, S(4), RGB(255, 176, 0));
+    HGDIOBJ op = SelectObject(dc, outer);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, S(10), S(10));
+    HPEN inner = CreatePen(PS_INSIDEFRAME, S(2) > 1 ? S(2) : 1, RGB(28, 28, 28));
+    SelectObject(dc, inner);
+    RoundRect(dc, r.left + S(4), r.top + S(4), r.right - S(4), r.bottom - S(4), S(8), S(8));
+    SelectObject(dc, op);
+    SelectObject(dc, obr);
+    DeleteObject(outer);
+    DeleteObject(inner);
 }
 
 void PaintHeader(HDC dc, const RECT& rc, HICON icon, const std::wstring& title, const std::wstring& subtitle, const std::vector<Chip>& chips, int rightReserve) {
@@ -343,6 +357,11 @@ void DrawTab(const DRAWITEMSTRUCT* d, const wchar_t* text, Cat c, bool selected)
     RoundRect(dc, t.left, t.top, t.right, t.bottom + S(10), S(12), S(12));   // bottom corners hidden under the page border
     SelectObject(dc, ob); SelectObject(dc, op);
     DeleteObject(fb); DeleteObject(pen);
+    if (selected && GetFocus() == d->hwndItem && !(SendMessageW(d->hwndItem, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
+        RECT fr = t;   // полоса вкладок в фокусе (клавиатура): то же янтарное кольцо, что у кнопок
+        fr.bottom -= S(1);
+        DrawFocusRing(dc, fr);
+    }
     if (!selected) {   // colour hint under inactive tabs
         RECT u = {t.left + S(12), t.bottom - S(5), t.right - S(12), t.bottom - S(2)};
         HBRUSH ub = CreateSolidBrush(Blend(RGB(238, 242, 248), acc, 70));

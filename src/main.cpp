@@ -26,6 +26,12 @@
 #pragma comment(lib, "comdlg32.lib")
 
 using namespace wr;
+namespace wr { namespace ui {
+bool EnterClicksButton(const MSG& msg);   // ui_common.cpp — управление с клавиатуры
+bool ToolWindowKeys(MSG& msg);
+HWND ArrowNeighbor(HWND root, HWND from, UINT vk, bool (*accept)(HWND));
+void FocusWithCues(HWND h);
+} }
 
 namespace {
 
@@ -907,7 +913,7 @@ void CatDrawItem(const DRAWITEMSTRUCT* d) {
     RECT tr{r.left + S(14), r.top, pill.left - S(8), r.bottom};
     DrawTextW(dc, buf, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SelectObject(dc, of);
-    if (d->itemState & ODS_FOCUS) DrawFocusRect(dc, &r);
+    if ((d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT)) theme::DrawFocusRing(dc, r);   // хорошо заметно с клавиатуры
 }
 
 void CatLayout(HWND h) {
@@ -1411,6 +1417,65 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, m, wp, lp);
 }
 
+// Вкладки и кнопки главного окна с клавиатуры (в WinRE на ноутбуке тачпад часто не работает — нет драйвера I2C):
+// Ctrl+Tab / Ctrl+Shift+Tab — следующая/предыдущая вкладка, Ctrl+1…9 — по номеру; на полосе вкладок Enter, пробел
+// или стрелка вниз — к кнопкам вкладки; стрелки на кнопках — к соседней кнопке, вверх с первого ряда — к вкладкам.
+bool IsActionBtn(HWND h) { int id = GetDlgCtrlID(h); return id >= IDC_ACTION0 && id < IDC_ACTION0 + kActionCount; }
+bool NotActionBtn(HWND h) { return !IsActionBtn(h); }
+HWND FirstActionBtn() {
+    HWND best = nullptr;
+    RECT br{};
+    for (int i = 0; i < kActionCount; ++i) {
+        if (!g_btn[i] || !IsWindowVisible(g_btn[i]) || !IsWindowEnabled(g_btn[i])) continue;
+        RECT r;
+        GetWindowRect(g_btn[i], &r);
+        if (!best || r.top < br.top - 4 || (r.top - br.top <= 4 && br.top - r.top <= 4 && r.left < br.left)) { best = g_btn[i]; br = r; }
+    }
+    return best;
+}
+void ShowCues() { SendMessageW(g_wnd, WM_CHANGEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEFOCUS | UISF_HIDEACCEL), 0); }
+
+bool MainTabKeys(const MSG& msg) {
+    if (msg.message != WM_KEYDOWN || !g_tab || GetKeyState(VK_MENU) < 0) return false;
+    if (GetAncestor(msg.hwnd, GA_ROOT) != g_wnd) return false;
+    WPARAM k = msg.wParam;
+    bool ctrl = GetKeyState(VK_CONTROL) < 0;
+    HWND f = GetFocus();
+    if (ctrl) {
+        int n = TabCtrl_GetItemCount(g_tab), cur = TabCtrl_GetCurSel(g_tab), to = -1;
+        if (n <= 0) return false;
+        if (k == VK_TAB) to = (cur + (GetKeyState(VK_SHIFT) < 0 ? n - 1 : 1)) % n;
+        else if (k >= '1' && k <= '9') to = (int)(k - '1');
+        else if (k >= VK_NUMPAD1 && k <= VK_NUMPAD9) to = (int)(k - VK_NUMPAD1);
+        if (to < 0 || to >= n) return false;
+        TabCtrl_SetCurSel(g_tab, to);
+        ShowTabButtons();
+        SetFocus(g_tab);
+        ShowCues();
+        InvalidateRect(g_tab, nullptr, FALSE);
+        return true;
+    }
+    if (f == g_tab && (k == VK_RETURN || k == VK_SPACE || k == VK_DOWN)) {   // войти во вкладку
+        HWND b = FirstActionBtn();
+        if (b) { SetFocus(b); ShowCues(); }
+        return true;
+    }
+    if (f && (k == VK_LEFT || k == VK_RIGHT || k == VK_UP || k == VK_DOWN)) {
+        wchar_t cls[16] = {0};
+        GetClassNameW(f, cls, 16);
+        if (_wcsicmp(cls, L"Button") != 0) return false;   // списки, поля, полоса вкладок — стрелки как обычно
+        if (IsActionBtn(f)) {
+            HWND nb = wr::ui::ArrowNeighbor(g_wnd, f, (UINT)k, IsActionBtn);
+            if (!nb && k == VK_UP) { SetFocus(g_tab); ShowCues(); InvalidateRect(g_tab, nullptr, FALSE); return true; }
+            wr::ui::FocusWithCues(nb);
+            return true;
+        }
+        wr::ui::FocusWithCues(wr::ui::ArrowNeighbor(g_wnd, f, (UINT)k, NotActionBtn));
+        return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 namespace wr {
@@ -1534,6 +1599,15 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_F1) { ShowHelp(HelpTopicForWindow(msg.hwnd)); continue; }   // F1 — справка (в окне инструмента — его раздел)
+        {   // полоса вкладок рисует выделение сама — перерисовать, когда фокус пришёл на неё или ушёл
+            static HWND lastFocus = nullptr;
+            HWND nowFocus = GetFocus();
+            if (nowFocus != lastFocus && g_tab && (nowFocus == g_tab || lastFocus == g_tab)) InvalidateRect(g_tab, nullptr, FALSE);
+            lastFocus = nowFocus;
+        }
+        if (MainTabKeys(msg)) continue;            // вкладки и кнопки главного окна: Ctrl+Tab, Ctrl+1…9, стрелки, Enter
+        if (wr::ui::ToolWindowKeys(msg)) continue; // окна инструментов: Tab, Enter на кнопке, Esc
+        if (wr::ui::EnterClicksButton(msg)) continue;   // главное окно и каталог: Enter нажимает кнопку с фокусом
         if (g_cat && IsDialogMessageW(g_cat, &msg)) continue;
         if (!IsDialogMessageW(w, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     }

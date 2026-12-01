@@ -9,6 +9,8 @@ UiHost g_ui;
 
 namespace ui {
 
+bool EnterClicksButton(const MSG& msg);   // ниже: управление с клавиатуры
+
 namespace {
 struct FormState {
     std::vector<FormField>* f = nullptr;
@@ -142,6 +144,7 @@ bool FormDialog(HWND owner, const std::wstring& title, std::vector<FormField>& f
     MSG msg;
     while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_F1) { ShowHelp(HelpTopicForWindow(owner)); continue; }
+        if (EnterClicksButton(msg)) continue;   // Enter на «Отмена» — это отмена, а не OK
         if (!IsDialogMessageW(h, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     }
     if (!st.done) PostQuitMessage(0);
@@ -177,6 +180,129 @@ bool RefreshTargetCombo(HWND combo, std::vector<Target>& list, bool offlineOnly)
     for (size_t i = 0; i < list.size(); ++i)
         if (!keep.empty() && list[i].winDir == keep) { SendMessageW(combo, CB_SETCURSEL, (WPARAM)i, 0); break; }
     return true;
+}
+
+// ---------- Управление с клавиатуры (WinRE/WinPE без мыши и тачпада) ----------
+namespace {
+bool ClassIs(HWND h, const wchar_t* cls) {
+    wchar_t c[64] = {0};
+    return h && GetClassNameW(h, c, 64) && !_wcsicmp(c, cls);
+}
+// Показать рамку фокуса: Windows прячет её, пока окно не узнает, что работают с клавиатуры.
+void ShowFocusCues(HWND root) { SendMessageW(root, WM_CHANGEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEFOCUS | UISF_HIDEACCEL), 0); }
+// Наш инструмент: класс окна «WR…», кроме модальных окон со своим циклом сообщений.
+bool IsToolWindow(HWND root) {
+    if (!root || root == g_ui.main) return false;
+    wchar_t c[64] = {0};
+    if (!GetClassNameW(root, c, 64) || c[0] != L'W' || c[1] != L'R') return false;
+    return wcscmp(c, L"WRForm") != 0 && wcscmp(c, L"WRWinPeBuild") != 0;
+}
+// Элемент окна верхнего уровня, внутри которого стоит фокус (поле внутри комбо — сам комбо).
+HWND TopControl(HWND root, HWND f) {
+    while (f && GetParent(f) && GetParent(f) != root) f = GetParent(f);
+    return f;
+}
+}  // namespace
+
+// Сосед по стрелке: ближайшая видимая доступная кнопка в направлении vk (вверх/вниз/влево/вправо).
+// accept — какие кнопки годятся (nullptr — любые, кроме рамок групп). Сначала — в том же ряду/столбце.
+namespace {
+struct NeighborSearch { HWND root, from; UINT vk; bool (*accept)(HWND); RECT fr; HWND best; long long score; };
+BOOL CALLBACK NeighborProc(HWND h, LPARAM lp) {
+    auto& c = *(NeighborSearch*)lp;
+    if (h == c.from || !IsWindowVisible(h) || !IsWindowEnabled(h) || !ClassIs(h, L"Button")) return TRUE;
+    LONG st = GetWindowLongW(h, GWL_STYLE);
+    if ((st & BS_TYPEMASK) == BS_GROUPBOX || !(st & WS_TABSTOP)) return TRUE;
+    if (c.accept && !c.accept(h)) return TRUE;
+    if (GetAncestor(h, GA_ROOT) != c.root) return TRUE;
+    RECT r;
+    GetWindowRect(h, &r);
+    long cx = (c.fr.left + c.fr.right) / 2, cy = (c.fr.top + c.fr.bottom) / 2;
+    long px = (r.left + r.right) / 2, py = (r.top + r.bottom) / 2;
+    long prim = 0, gap = 0;
+    bool horiz = c.vk == VK_LEFT || c.vk == VK_RIGHT;
+    if (c.vk == VK_RIGHT) prim = px - cx;
+    else if (c.vk == VK_LEFT) prim = cx - px;
+    else if (c.vk == VK_DOWN) prim = py - cy;
+    else prim = cy - py;
+    if (prim <= 4) return TRUE;   // не в ту сторону
+    if (horiz) gap = r.bottom < c.fr.top ? c.fr.top - r.bottom : r.top > c.fr.bottom ? r.top - c.fr.bottom : 0;
+    else gap = r.right < c.fr.left ? c.fr.left - r.right : r.left > c.fr.right ? r.left - c.fr.right : 0;
+    long long score = (long long)prim + 6LL * gap + (gap ? 100000LL : 0);   // свой ряд/столбец — всегда раньше
+    if (!c.best || score < c.score) { c.best = h; c.score = score; }
+    return TRUE;
+}
+}  // namespace
+
+HWND ArrowNeighbor(HWND root, HWND from, UINT vk, bool (*accept)(HWND)) {
+    NeighborSearch c{root, from, vk, accept, {}, nullptr, 0};
+    GetWindowRect(from, &c.fr);
+    EnumChildWindows(root, NeighborProc, (LPARAM)&c);
+    return c.best;
+}
+
+void FocusWithCues(HWND h) {
+    if (!h) return;
+    SetFocus(h);
+    ShowFocusCues(GetAncestor(h, GA_ROOT));
+}
+
+bool EnterClicksButton(const MSG& msg) {
+    if (msg.message != WM_KEYDOWN || msg.wParam != VK_RETURN) return false;
+    if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0) return false;
+    HWND f = GetFocus();
+    if (!f || f != msg.hwnd || !ClassIs(f, L"Button")) return false;
+    LONG st = GetWindowLongW(f, GWL_STYLE) & BS_TYPEMASK;
+    if (st != BS_OWNERDRAW && st != BS_PUSHBUTTON && st != BS_DEFPUSHBUTTON) return false;
+    if (IsWindowEnabled(f)) SendMessageW(f, BM_CLICK, 0, 0);
+    return true;
+}
+
+bool ToolWindowKeys(MSG& msg) {
+    if (msg.message != WM_KEYDOWN) return false;
+    if (GetKeyState(VK_MENU) < 0) return false;
+    HWND root = GetAncestor(msg.hwnd, GA_ROOT);
+    if (!IsToolWindow(root)) return false;
+    HWND f = GetFocus();
+    if (!f || (f != root && !IsChild(root, f))) return false;
+    WPARAM k = msg.wParam;
+    bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+
+    if (f == root) {   // окно только что открыто, фокуса нет ни на одном элементе — ставим на первый
+        if (k == VK_ESCAPE) { PostMessageW(root, WM_CLOSE, 0, 0); return true; }
+        if (k != VK_TAB && k != VK_RETURN && k != VK_SPACE && k != VK_UP && k != VK_DOWN) return false;
+        HWND first = GetNextDlgTabItem(root, nullptr, FALSE);
+        if (first) { SetFocus(first); ShowFocusCues(root); }
+        return true;
+    }
+    HWND ctl = TopControl(root, f);
+    if (f != ctl && (ClassIs(ctl, WC_LISTVIEWW) || ClassIs(ctl, WC_TREEVIEWW))) return false;   // переименование в списке
+
+    if (k == VK_TAB && !ctrl) {
+        UINT code = (UINT)SendMessageW(f, WM_GETDLGCODE, k, (LPARAM)&msg);
+        if (code & DLGC_WANTTAB) return false;
+        HWND nx = GetNextDlgTabItem(root, ctl, shift ? TRUE : FALSE);
+        if (nx && nx != ctl) {
+            SetFocus(nx);
+            if (ClassIs(nx, L"Edit") && !(GetWindowLongW(nx, GWL_STYLE) & ES_MULTILINE)) SendMessageW(nx, EM_SETSEL, 0, -1);
+        }
+        ShowFocusCues(root);
+        return true;
+    }
+    if (k == VK_RETURN) return EnterClicksButton(msg);   // в полях и списках Enter остаётся у них (поиск, открыть файл)
+    if ((k == VK_LEFT || k == VK_RIGHT || k == VK_UP || k == VK_DOWN) && !ctrl && ClassIs(f, L"Button")) {
+        // стрелки на кнопке — к соседней кнопке по экрану (в списках, полях и деревьях стрелки работают как обычно)
+        LONG st = GetWindowLongW(f, GWL_STYLE) & BS_TYPEMASK;
+        if (st == BS_AUTORADIOBUTTON || st == BS_RADIOBUTTON) return false;   // переключатели — своя группа
+        FocusWithCues(ArrowNeighbor(root, f, (UINT)k, nullptr));
+        return true;
+    }
+    if (k == VK_ESCAPE && !ctrl) {
+        if (ClassIs(ctl, L"ComboBox") && SendMessageW(ctl, CB_GETDROPPEDSTATE, 0, 0)) return false;   // сначала закрыть список
+        PostMessageW(root, WM_CLOSE, 0, 0);
+        return true;
+    }
+    return false;
 }
 
 }  // namespace ui

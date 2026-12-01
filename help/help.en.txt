@@ -27,6 +27,16 @@ Program files:
 - "English / Русский" — interface language.
 - Right-click on the log or a table — copy, save and other actions.
 
+## Keyboard control
+The whole program works without a mouse — this matters in WinRE and WinPE on a laptop, where the touchpad often does not work (no I2C controller driver). A USB mouse always works in WinRE.
+- Tab / Shift+Tab — next / previous element (button, list, field). The focused button or tab has a thick yellow frame.
+- Enter or Space — press the focused button. In a search or address field Enter starts the search or goes to the address; in the explorer list it opens the file.
+- Arrows on buttons — to the neighbouring button left, right, up or down. In a list, tree, field or drop-down list arrows work as usual.
+- Main window tabs: Left/Right on the tab strip — choose a tab; Enter, Space or Down — go to its buttons; Up from the top row of buttons — back to the tabs.
+- Ctrl+Tab / Ctrl+Shift+Tab — next / previous tab of the main window; Ctrl+1…Ctrl+9 — tab by number.
+- Menu key (≣) or Shift+F10 — context menu of a list or button.
+- Esc — close a tool window (if a drop-down list is open, it closes first). Alt+F4 — close any window.
+
 # Main window {#main}
 At the top is the header with badges: architecture, WinPE/WinRE, administrator rights, program version. On the right of the header: "Help" (green), "English / Русский" (violet) and "Exit" (red). Below are the settings, tabs with action buttons, and the log.
 

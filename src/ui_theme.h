@@ -41,6 +41,7 @@ COLORREF Accent(Cat c);
 
 // under — кисть фона под скруглёнными углами (nullptr — фон главного окна; в окнах инструментов — COLOR_BTNFACE).
 void DrawButton(const DRAWITEMSTRUCT* d, Cat c, bool hover, HBRUSH under = nullptr);
+void DrawFocusRing(HDC dc, const RECT& r);   // янтарное кольцо фокуса (клавиатура)
 COLORREF Mix(COLORREF a, COLORREF b, int pct);   // pct % цвета b поверх a
 void AttachHover(HWND button);        // subclass: repaint on mouse enter/leave
 bool IsHover(HWND button);
