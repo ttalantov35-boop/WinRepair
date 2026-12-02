@@ -13,6 +13,24 @@ std::string Sanitize(const std::string& s) {
     return o;
 }
 std::wstring WK(const std::string& s) { return W(s); }
+
+// Корень тома, на котором лежит файл ("D:\\" или путь точки подключения).
+std::string VolumeRootOf(const std::string& file) {
+    wchar_t vol[MAX_PATH] = {0};
+    if (!GetVolumePathNameW(W(file).c_str(), vol, MAX_PATH)) return "";
+    std::string r = U(vol);
+    if (!r.empty() && r.back() != '\\') r += '\\';
+    return r;
+}
+// Хватит ли места в папке dir для копии файла src с запасом 64 МБ (диск не заполняется до конца).
+bool HasRoomFor(const std::string& src, const std::string& dir) {
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (!GetFileAttributesExW(W(src).c_str(), GetFileExInfoStandard, &fa)) return true;   // размер неизвестен — пусть решит CopyFile
+    unsigned long long size = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+    ULARGE_INTEGER freeB{};
+    if (!GetDiskFreeSpaceExW(W(dir).c_str(), &freeB, nullptr, nullptr)) return true;
+    return freeB.QuadPart >= size + (64ull << 20);
+}
 }  // namespace
 
 // ---- privileges ------------------------------------------------------------------------------------------
@@ -124,7 +142,19 @@ bool HiveManager::load(const HiveInfo& h, std::string& err) {
     EnablePriv(SE_RESTORE_NAME);
     backupDir_ = BackupDirFor(h.file, "hives");        // one folder per examined volume
     std::string bk = backupDir_ + h.mount + ".hiv";    // copy BEFORE the registry locks the file
-    if (!BackupOncePerSession("hive:" + bk)) Logger::I().log(Lvl::Info, "Копия куста уже сохранена в этом сеансе: " + bk);
+    // WinPE/WinRE: папка программы лежит на RAM-диске X: (обычно 32–512 МБ). Куст SOFTWARE занимает сотни МБ:
+    // копия на X: заполняет диск, и среда начинает аварийно закрывать программы. Тогда копия кладётся на диск самой системы.
+    bool room = HasRoomFor(h.file, backupDir_);
+    if (!room) {
+        std::string alt = VolumeRootOf(h.file);
+        if (!alt.empty()) {
+            alt += "WinRepair_Backups\\" + VolumeId(h.file) + "\\hives\\";
+            MakeDirs(alt);
+            if (HasRoomFor(h.file, alt)) { bk = alt + h.mount + ".hiv"; room = true; }
+        }
+    }
+    if (!room) Logger::I().log(Lvl::Warn, "Нет места для копии куста " + h.file + " — копия не сделана (куст открыт без резервной копии).");
+    else if (!BackupOncePerSession("hive:" + bk)) Logger::I().log(Lvl::Info, "Копия куста уже сохранена в этом сеансе: " + bk);
     else if (!CopyFileW(W(h.file).c_str(), W(bk).c_str(), FALSE)) Logger::I().log(Lvl::Warn, "Не удалось сделать копию куста " + h.file + ": " + ErrMsg(GetLastError()));
     else {
         Logger::I().log(Lvl::Info, "Резервная копия куста (одна на систему, заменяет прежнюю): " + bk);

@@ -48,7 +48,7 @@ You can write the image without formatting **only if the stick is already FAT32*
 
 ## 5. Creating the stick in the program
 
-1. WinRepair → **Overview** tab (the orange button) or "Repair tools" → **"Create a bootable WinPE USB stick with WinRepair…"**.
+1. WinRepair → the **"4 Boot"** tab (or the WinRE window) → **"Create a bootable WinPE USB stick with WinRepair…"**.
 2. In the dialog choose:
    - **Destination:** the stick's root (e.g. `E:\`). A folder also works (default `D:\WinPE_WR`); copy its contents to the stick manually afterwards.
    - **Base:** **"Windows install image"** (no ADK), **"ADK WinPE"** or this system's `winre.wim`.

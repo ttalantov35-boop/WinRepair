@@ -43,4 +43,13 @@ void PartExtend(Ctx& c, int disk, unsigned part, unsigned long long mb);  // mb 
 void PartClean(Ctx& c, int disk);                                  // стереть таблицу разделов диска
 void PartConvert(Ctx& c, int disk, bool toGpt);                    // диск должен быть пустым (после clean)
 
+// Копия таблицы разделов (src/core/ptable_backup.h): начало и конец диска и сектора EBR, без данных разделов.
+// Делается сама перед каждой операцией выше (кроме смены буквы); без неё операция не выполняется.
+bool PartBackup(Ctx& c, int disk, const std::string& reason, std::string& path);
+std::string PartBackupDefaultDir();   // папка копий рядом с программой (с завершающим «\»)
+// Сведения о копии и проверка, подходит ли она к диску disk (только чтение). false — файл не годится (err).
+bool PartBackupInfo(const std::string& file, int disk, std::string& text, bool& canRestore, std::string& err);
+// Записать таблицу из копии на диск disk: проверка диска, копия текущей разметки, отключение томов, запись и сверка.
+void PartRestore(Ctx& c, int disk, const std::string& file);
+
 }  // namespace wr

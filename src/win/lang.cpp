@@ -15,7 +15,7 @@ std::unordered_map<std::string, std::string> g_cache;
 
 bool WideHasCyr(const std::wstring& s) { for (wchar_t c : s) if (c >= 0x0400 && c <= 0x04FF) return true; return false; }
 
-std::string ReadIniLang(const std::string& path) {
+std::string ReadIniKey(const std::string& path, const std::string& key) {
     std::vector<uint8_t> raw;
     if (!ReadBytes(path, raw, 4096)) return "";
     std::string t((const char*)raw.data(), raw.size());
@@ -26,9 +26,32 @@ std::string ReadIniLang(const std::string& path) {
         std::string l = trim(t.substr(p, e - p));
         p = e + 1;
         std::string ll = toLowerUtf8(l);
-        if (ll.rfind("lang", 0) == 0) { size_t eq = ll.find('='); if (eq != std::string::npos) return trim(ll.substr(eq + 1)); }
+        size_t eq = ll.find('=');
+        if (eq != std::string::npos && trim(ll.substr(0, eq)) == key) return trim(ll.substr(eq + 1));
     }
     return "";
+}
+std::string ReadIniLang(const std::string& path) { return ReadIniKey(path, "lang"); }
+
+// Все строки файла настроек, кроме key, + новая строка key=value.
+std::string IniMerged(const std::string& path, const std::string& key, const std::string& value) {
+    std::vector<uint8_t> raw;
+    std::string out;
+    if (ReadBytes(path, raw, 4096)) {
+        std::string t((const char*)raw.data(), raw.size());
+        size_t p = 0;
+        while (p < t.size()) {
+            size_t e = t.find('\n', p);
+            if (e == std::string::npos) e = t.size();
+            std::string l = trim(t.substr(p, e - p));
+            p = e + 1;
+            if (l.empty()) continue;
+            size_t eq = l.find('=');
+            if (eq != std::string::npos && toLowerUtf8(trim(l.substr(0, eq))) == key) continue;
+            out += l + "\r\n";
+        }
+    }
+    return out + key + "=" + value + "\r\n";
 }
 }  // namespace
 
@@ -88,8 +111,17 @@ void InitLanguage() {
 
 void SetLanguage(Lang l) {
     g_lang = l;
-    std::string body = std::string("lang=") + (l == Lang::EN ? "en" : "ru") + "\r\n";
-    if (!WriteText(ExeDir() + "WinRepair.ini", body, false)) WriteText(DataDir() + "settings.ini", body, false);
+    SetSetting("lang", l == Lang::EN ? "en" : "ru");
+}
+
+std::string GetSetting(const std::string& key) {
+    std::string v = ReadIniKey(ExeDir() + "WinRepair.ini", key);
+    return v.empty() ? ReadIniKey(DataDir() + "settings.ini", key) : v;
+}
+
+void SetSetting(const std::string& key, const std::string& value) {
+    std::string exeIni = ExeDir() + "WinRepair.ini", dataIni = DataDir() + "settings.ini";
+    if (!WriteText(exeIni, IniMerged(exeIni, key, value), false)) WriteText(dataIni, IniMerged(dataIni, key, value), false);
 }
 
 int TrMessageBox(HWND h, const wchar_t* text, const wchar_t* caption, UINT flags) {

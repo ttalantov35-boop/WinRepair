@@ -13,6 +13,7 @@ const char* KindTitle(const std::string& k) {
     if (k == "bcd-live") return "Загрузка (BCD)";
     if (k == "file") return "Файлы";
     if (k == "quarantine") return "Карантин";
+    if (k == "acl") return "Права доступа (icacls)";
     return "Прочее";
 }
 
@@ -33,6 +34,13 @@ bool RestoreOne(const SessionChange& c, std::string& err) {
     if (c.kind == "file") {
         SafetyCopy(c.src);
         if (!CopyFileW(W(c.backup).c_str(), W(c.src).c_str(), FALSE)) { err = ErrMsg(GetLastError()); return false; }
+        return true;
+    }
+    if (c.kind == "acl") {
+        // копия icacls /save сделана для папки внутри c.src: /restore выполняется на родительской папке
+        if (!PathExists(c.backup)) { err = "нет файла копии прав: " + c.backup; return false; }
+        ProcResult r = RunProcess("\"" + SysTool("icacls.exe") + "\" \"" + c.src + "\" /restore \"" + c.backup + "\" /C /Q", "", nullptr, nullptr, 3600);
+        if (!r.started || r.exitCode != 0) { err = "icacls /restore: " + (r.output.empty() ? fmt("код %lu", (unsigned long)r.exitCode) : truncUtf8(r.output, 300)); return false; }
         return true;
     }
     if (c.kind == "bcd-live") {
@@ -64,7 +72,7 @@ bool RestoreOne(const SessionChange& c, std::string& err) {
 }  // namespace
 
 std::string UndoSummary(const std::vector<SessionChange>& v) {
-    const char* order[] = {"quarantine", "file", "reg", "bcd-live", "hive"};
+    const char* order[] = {"quarantine", "file", "acl", "reg", "bcd-live", "hive"};
     std::string s;
     for (const char* k : order) {
         int n = 0;
@@ -84,7 +92,7 @@ std::string UndoSummary(const std::vector<SessionChange>& v) {
 UndoReport UndoRestore(const std::vector<SessionChange>& v) {
     UndoReport r;
     // порядок: карантин и файлы, ветки реестра, BCD, в конце — кусты целиком
-    const char* order[] = {"quarantine", "file", "reg", "bcd-live", "hive"};
+    const char* order[] = {"quarantine", "file", "acl", "reg", "bcd-live", "hive"};
     for (const char* k : order) {
         for (const auto& c : v) {
             if (c.kind != std::string(k)) continue;

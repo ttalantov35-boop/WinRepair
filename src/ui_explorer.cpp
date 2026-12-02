@@ -2,6 +2,7 @@
 // take ownership when access is denied, search. Works in WinPE/WinRE without Explorer.
 #include "ui_tools_common.h"
 #include "win/offreg.h"
+#include "modules/rescue.h"   // ShadowLinks: открытые теневые копии — корнями дерева
 #include <shellapi.h>
 #include <shlobj.h>
 #include <cctype>
@@ -11,7 +12,7 @@ namespace ui {
 
 namespace {
 
-enum { ID_TREE = 8001, ID_LIST, ID_ADDR, ID_GO, ID_UP, ID_BACK, ID_FWD, ID_QF, ID_FIND, ID_STATUS, ID_NOTE, ID_B0 = 8100, NB = 12 };
+enum { ID_TREE = 8001, ID_LIST, ID_ADDR, ID_GO, ID_UP, ID_BACK, ID_FWD, ID_QF, ID_FIND, ID_STATUS, ID_NOTE, ID_LEGEND, ID_B0 = 8100, NB = 12 };
 
 struct FItem {
     std::string name;
@@ -23,7 +24,9 @@ struct FItem {
 };
 
 struct State {
-    HWND wnd = nullptr, tree, list, addr, qf, status, note, btn[NB], bBack, bFwd, bUp, bGo, bFind;
+    HWND wnd = nullptr, tree, list, addr, qf, status, note, legend, btn[NB], bBack, bFwd, bUp, bGo, bFind;
+    RECT navBand{};
+    Tone statusTone = Tone::Blue;   // цвет строки состояния: синий — обычное, красный — ошибка, бирюзовый — буфер
     std::vector<std::unique_ptr<std::string>> paths;
     std::vector<FItem> items;
     std::string cur;                 // current folder, always with trailing backslash ("" = list of drives)
@@ -37,17 +40,38 @@ struct State {
 };
 State E;
 
+void SetStatus(const std::wstring& text, Tone t) {
+    E.statusTone = t;
+    SetWindowTextW(E.status, text.c_str());
+    InvalidateRect(E.status, nullptr, TRUE);
+}
+
 // ---- helpers ---------------------------------------------------------------------------------------------
 std::string Slash(std::string p) { if (!p.empty() && p.back() != '\\') p += '\\'; return p; }
-std::string NoSlash(std::string p) { while (p.size() > 3 && p.back() == '\\') p.pop_back(); return p; }
 std::string Lower(const std::string& s) { return toLowerUtf8(s); }
-std::string Parent(const std::string& p) {
-    std::string n = NoSlash(p);
-    size_t k = n.find_last_of('\\');
-    if (n.size() <= 3 || k == std::string::npos) return "";
-    return k <= 2 ? n.substr(0, 3) : n.substr(0, k + 1);
+// Корень пути: «D:\» или корень теневой копии «\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN\» (так снимок открывается в WinPE,
+// где папку-ссылку на него сделать нельзя). Для остальных путей — пусто.
+std::string RootOf(const std::string& p) {
+    static const std::string pre = "\\\\?\\globalroot\\device\\";
+    if (p.size() > pre.size() && toLowerUtf8(p.substr(0, pre.size())) == pre) {
+        size_t k = p.find('\\', pre.size());
+        return k == std::string::npos ? p + "\\" : p.substr(0, k + 1);
+    }
+    if (p.size() >= 2 && p[1] == ':') return p.substr(0, 2) + "\\";
+    return "";
 }
-bool IsDriveRoot(const std::string& p) { std::string n = NoSlash(p); return n.size() == 3 && n[1] == ':' && n[2] == '\\'; }
+std::string NoSlash(std::string p) {
+    size_t keep = std::max<size_t>(3, RootOf(p).size());
+    while (p.size() > keep && p.back() == '\\') p.pop_back();
+    return p;
+}
+std::string Parent(const std::string& p) {
+    std::string n = NoSlash(p), r = RootOf(n);
+    size_t k = n.find_last_of('\\');
+    if (r.empty() || Slash(n).size() <= r.size() || k == std::string::npos) return "";
+    return k + 1 <= r.size() ? r : n.substr(0, k + 1);
+}
+bool IsDriveRoot(const std::string& p) { std::string r = RootOf(p); return !r.empty() && Slash(NoSlash(p)) == r; }
 bool InWindows(const std::string& p) {
     std::string l = Lower(p);
     if (l.size() < 10 || l[1] != ':') return false;
@@ -172,7 +196,7 @@ void FillList() {
     for (auto& f : E.items) { if (f.dir) ++nd; else { ++nf; total += f.size; } }
     std::string st = fmt("  Папок: %d, файлов: %d (%s)", nd, nf, SizeStr(total).c_str());
     if (E.searchMode) st = fmt("  Найдено: %zu", E.items.size());
-    SetWindowTextW(E.status, (W(E.searchMode ? "" : E.cur) + TrW(W(st))).c_str());
+    SetStatus(L"  " + W(E.searchMode ? "" : E.cur) + TrW(W(st)), Tone::Blue);
 }
 
 // ---- tree ------------------------------------------------------------------------------------------------------
@@ -220,14 +244,22 @@ void FillDrives() {
         if (PathExists(root + "Windows\\System32\\config\\SYSTEM")) text += "  — Windows";
         AddNode(TVI_ROOT, text, root, IconFor("", true));
     }
+    // открытые теневые копии (окно «Теневые копии» → «Открыть в проводнике») — отдельными корнями дерева
+    for (const auto& l : ShadowLinks()) AddNode(TVI_ROOT, l.second, Slash(l.first), IconFor("", true));
 }
 void TreeSelect(const std::string& path) {
-    std::string n = NoSlash(path);
-    if (n.size() < 3) return;
-    HTREEITEM it = TreeView_GetRoot(E.tree);
-    while (it && Lower(ItemPath(it)).compare(0, 1, Lower(n.substr(0, 1))) != 0) it = TreeView_GetNextSibling(E.tree, it);
+    std::string n = NoSlash(path), r = Lower(RootOf(n));
+    if (r.empty()) return;
+    // сначала корень, совпадающий с путём целиком (снимок через папку-ссылку), иначе — по корню диска / снимка
+    HTREEITEM it = TreeView_GetRoot(E.tree), best = nullptr;
+    size_t bestLen = 0;
+    for (; it; it = TreeView_GetNextSibling(E.tree, it)) {
+        std::string ip = Lower(Slash(ItemPath(it)));
+        if (Lower(Slash(n)).compare(0, ip.size(), ip) == 0 && ip.size() > bestLen) { best = it; bestLen = ip.size(); }
+    }
+    it = best;
     if (!it) return;
-    size_t pos = 3;
+    size_t pos = bestLen;
     while (pos < n.size()) {
         size_t e = n.find('\\', pos);
         std::string part = n.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
@@ -251,17 +283,17 @@ void Navigate(std::string path, bool record = true, bool syncTree = true) {
     if (path.size() >= 2 && path.front() == '"' && path.back() == '"') path = path.substr(1, path.size() - 2);
     std::replace(path.begin(), path.end(), '/', '\\');
     if (path.size() == 2 && path[1] == ':') path += "\\";
-    if (path.size() < 3 || path[1] != ':') { SetWindowTextW(E.status, TrW(L"  Введите путь вида D:\\Windows").c_str()); return; }
+    if (RootOf(path).empty()) { SetStatus(TrW(L"  Введите путь вида D:\\Windows"), Tone::Orange); return; }
     path = Slash(path);
     DWORD a = GetFileAttributesW(W(path).c_str());
     if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {
-        SetWindowTextW(E.status, (TrW(L"  Папка не найдена: ") + W(path)).c_str());
+        SetStatus(TrW(L"  Папка не найдена: ") + W(path), Tone::Red);
         return;
     }
     std::vector<FItem> v;
     std::string err;
     if (!LoadDir(path, v, err)) {
-        SetWindowTextW(E.status, (TrW(L"  Нет доступа: ") + W(path) + L"  —  " + W(err) + TrW(L"  (кнопка «Владелец и права…» может помочь)")).c_str());
+        SetStatus(TrW(L"  Нет доступа: ") + W(path) + L"  —  " + W(err) + TrW(L"  (кнопка «Владелец и права…» может помочь)"), Tone::Red);
         return;
     }
     if (record && !E.cur.empty() && E.cur != path) { E.back.push_back(E.cur); E.fwd.clear(); }
@@ -389,7 +421,7 @@ void DeleteSelected(bool permanent) {
 void CopyToClip(bool cut) {
     E.clip = SelPaths();
     E.clipCut = cut;
-    SetWindowTextW(E.status, W(fmt("  В буфере: %zu (%s)", E.clip.size(), cut ? "переместить" : "копировать")).c_str());
+    SetStatus(W(fmt("  В буфере: %zu (%s)", E.clip.size(), cut ? "переместить" : "копировать")), Tone::Teal);
 }
 void Paste() {
     if (E.clip.empty() || E.cur.empty() || E.searchMode) return;
@@ -658,27 +690,32 @@ void Layout() {
     RECT rc;
     GetClientRect(E.wnd, &rc);
     int W_ = rc.right, H = rc.bottom, m = S(8), y = m;
-    int bt = S(30);
-    Place(E.bBack, m, y, bt, S(28));
-    Place(E.bFwd, m + bt + S(2), y, bt, S(28));
-    Place(E.bUp, m + 2 * (bt + S(2)), y, bt, S(28));
-    int ax = m + 3 * (bt + S(2)) + S(6);
-    int xFind = W_ - m - S(80), xQf = xFind - S(4) - S(260), xGo = xQf - S(6) - S(84);
-    Place(E.addr, ax, y + S(1), std::max(S(100), xGo - S(6) - ax), S(26));
-    Place(E.bGo, xGo, y, S(84), S(28));
-    Place(E.qf, xQf, y + S(1), S(260), S(26));
-    Place(E.bFind, xFind, y, S(80), S(28));
-    y += S(32);
-    Place(E.note, m, y, W_ - 2 * m, S(18));
-    y += S(22);
-    int rows = 2, bh = S(30);
-    int bodyH = H - y - m - rows * (bh + S(6)) - S(26);
-    int treeW = std::max(S(220), W_ * 22 / 100);
+    // строка адреса на подсвеченной панели, как «Целевая ОС» в главном окне
+    E.navBand = {m, y, W_ - m, y + S(48)};
+    int by = y + S(9), bt = S(36), eh = S(30);
+    int x = m + S(10);
+    Place(E.bBack, x, by, bt, eh); x += bt + S(3);
+    Place(E.bFwd, x, by, bt, eh); x += bt + S(3);
+    Place(E.bUp, x, by, bt, eh); x += bt + S(10);
+    int xFind = W_ - m - S(10) - S(90), xQf = xFind - S(6) - S(280), xGo = xQf - S(12) - S(100);
+    Place(E.addr, x, by, std::max(S(100), xGo - S(6) - x), eh);
+    Place(E.bGo, xGo, by, S(100), eh);
+    Place(E.qf, xQf, by, S(280), eh);
+    Place(E.bFind, xFind, by, S(90), eh);
+    InvalidateRect(E.wnd, &E.navBand, TRUE);
+    y += S(54);
+    Place(E.note, m, y, W_ - 2 * m, S(40));
+    y += S(46);
+    int rows = 2, bh = S(32);
+    int bodyH = H - y - m - rows * (bh + S(6)) - S(30) - S(22);
+    int treeW = std::max(S(230), W_ * 22 / 100);
     Place(E.tree, m, y, treeW, bodyH);
     Place(E.list, m + treeW + m, y, W_ - treeW - 3 * m, bodyH);
     y += bodyH + S(4);
-    Place(E.status, m, y, W_ - 2 * m, S(20));
-    y += S(24);
+    Place(E.legend, m, y, W_ - 2 * m, S(18));
+    y += S(22);
+    Place(E.status, m, y, W_ - 2 * m, S(26));
+    y += S(30);
     int per = NB / rows;
     int bw = (W_ - 2 * m - (per - 1) * S(6)) / per;
     for (int i = 0; i < NB; ++i) Place(E.btn[i], m + (i % per) * (bw + S(6)), y + (i / per) * (bh + S(6)), bw, bh);
@@ -705,7 +742,34 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
         case WM_CONTEXTMENU: return ContextMenu((HWND)wp, lp) ? 1 : 0;
         case WM_SIZE: if (E.btn[NB - 1]) Layout(); return 0;
-        case WM_GETMINMAXINFO: { auto* mm = (MINMAXINFO*)lp; mm->ptMinTrackSize.x = S(940); mm->ptMinTrackSize.y = S(560); return 0; }
+        case WM_GETMINMAXINFO: { auto* mm = (MINMAXINFO*)lp; mm->ptMinTrackSize.x = S(1000); mm->ptMinTrackSize.y = S(600); return 0; }
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(h, &ps);
+            theme::PaintTargetPanel(dc, E.navBand);
+            EndPaint(h, &ps);
+            return 0;
+        }
+        case WM_CTLCOLORSTATIC: {
+            HDC dc = (HDC)wp;
+            HWND c = (HWND)lp;
+            if (c == E.note) {
+                static HBRUSH yb = CreateSolidBrush(RGB(255, 247, 214));
+                SetBkColor(dc, RGB(255, 247, 214));
+                SetTextColor(dc, RGB(110, 70, 0));
+                return (LRESULT)yb;
+            }
+            if (c == E.status) {
+                static std::map<int, HBRUSH> br;
+                COLORREF bg = theme::Mix(RGB(255, 255, 255), ToneColor(E.statusTone), 14);
+                HBRUSH& b = br[(int)E.statusTone];
+                if (!b) b = CreateSolidBrush(bg);
+                SetBkColor(dc, bg);
+                SetTextColor(dc, theme::Mix(ToneColor(E.statusTone), RGB(0, 0, 0), 35));
+                return (LRESULT)b;
+            }
+            break;
+        }
         case WM_COMMAND: {
             int id = LOWORD(wp);
             if (id == ID_GO) Navigate(U(GetText(E.addr)));
@@ -771,12 +835,21 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                     else if (ctrl && k == 'V') Paste();
                     else if (ctrl && k == 'A') { ListView_SetItemState(E.list, -1, LVIS_SELECTED, LVIS_SELECTED); }
                     else if (ctrl && k == 'F') SetFocus(E.qf);
-                } else if (nh->code == NM_CUSTOMDRAW) {   // hidden/system items are greyed like in Explorer, quarantine stands out
+                } else if (nh->code == NM_CUSTOMDRAW) {
+                    // цвет строки: папки — синие, ссылки на папки — бирюзовые, карантин WinRepair_Removed — оранжевый жирный,
+                    // скрытые и системные — серые (как в Проводнике), файлы Windows — тёмно-красное имя (удаление — с повторным подтверждением)
                     auto* cd = (NMLVCUSTOMDRAW*)lp;
                     if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
                     if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
                         const FItem* f = ItemAt((int)cd->nmcd.dwItemSpec);
-                        if (f && (f->attr & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) cd->clrText = RGB(125, 125, 125);
+                        if (!f) return CDRF_DODEFAULT;
+                        std::string full = FullOf(*f);
+                        bool quar = Lower(full).find("winrepair_removed") != std::string::npos;
+                        if (quar) { cd->clrText = ToneColor(Tone::Orange); cd->clrTextBk = ToneBk(Tone::Orange); SelectObject(cd->nmcd.hdc, theme::Semi()); }
+                        else if (f->attr & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) cd->clrText = RGB(125, 125, 125);
+                        else if (f->reparse) cd->clrText = ToneColor(Tone::Teal);
+                        else if (f->dir) { cd->clrText = RGB(18, 64, 140); SelectObject(cd->nmcd.hdc, theme::Semi()); }
+                        else if (InWindows(full)) cd->clrText = RGB(150, 30, 30);
                         return CDRF_NEWFONT;
                     }
                     return CDRF_DODEFAULT;
@@ -808,21 +881,26 @@ void OpenOfflineExplorerAt(const std::string& path) {
     if (!E.wnd) {
         RegisterOnce(L"WRExplorer", Proc);
         E = State();
-        E.wnd = CreateWindowExW(0, L"WRExplorer", L"Офлайн-проводник — файлы выбранной Windows: просмотр, копирование, удаление", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, S(1240), S(740),
+        E.wnd = CreateWindowExW(0, L"WRExplorer", L"Офлайн-проводник — файлы выбранной Windows: просмотр, копирование, удаление (F1 — справка)", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, S(1240), S(740),
                                 g_ui.main, nullptr, GetModuleHandleW(nullptr), nullptr);
         HWND h = E.wnd;
-        E.bBack = Mk(h, L"BUTTON", L"←", BS_PUSHBUTTON | WS_TABSTOP, ID_BACK);
-        E.bFwd = Mk(h, L"BUTTON", L"→", BS_PUSHBUTTON | WS_TABSTOP, ID_FWD);
-        E.bUp = Mk(h, L"BUTTON", L"↑", BS_PUSHBUTTON | WS_TABSTOP, ID_UP);
+        E.bBack = MkBtn(h, L"←", ID_BACK, Tone::Gray);
+        E.bFwd = MkBtn(h, L"→", ID_FWD, Tone::Gray);
+        E.bUp = MkBtn(h, L"↑", ID_UP, Tone::Gray);
         E.addr = Mk(h, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, ID_ADDR, WS_EX_CLIENTEDGE);
+        SendMessageW(E.addr, WM_SETFONT, (WPARAM)theme::Semi(), TRUE);
         SetWindowSubclass(E.addr, AddrProc, 3, 0);
-        E.bGo = Mk(h, L"BUTTON", L"Перейти", BS_PUSHBUTTON | WS_TABSTOP, ID_GO);
+        E.bGo = MkBtn(h, L"Перейти", ID_GO, Tone::Blue);
         E.qf = Mk(h, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, ID_QF, WS_EX_CLIENTEDGE);
+        SendMessageW(E.qf, WM_SETFONT, (WPARAM)theme::Semi(), TRUE);
         SetWindowSubclass(E.qf, QfProc, 4, 0);
         SendMessageW(E.qf, EM_SETCUEBANNER, TRUE, (LPARAM)TrW(L"Фильтр / поиск (Enter — в подпапках, * ?)").c_str());
-        E.bFind = Mk(h, L"BUTTON", L"Найти", BS_PUSHBUTTON | WS_TABSTOP, ID_FIND);
-        E.note = Mk(h, L"STATIC", L"Удаление по умолчанию — в карантин X:\\WinRepair_Removed (обратимо). «Удалить навсегда» и файлы Windows требуют повторного подтверждения. Все изменения пишутся в журнал.", SS_LEFT, ID_NOTE);
+        E.bFind = MkBtn(h, L"Найти", ID_FIND, Tone::Blue);
+        E.note = Mk(h, L"STATIC", L"  Удаление по умолчанию — в карантин X:\\WinRepair_Removed (обратимо). «Удалить навсегда» и файлы Windows требуют повторного подтверждения. Все изменения пишутся в журнал.", SS_LEFT | SS_NOPREFIX, ID_NOTE);
+        SendMessageW(E.note, WM_SETFONT, (WPARAM)theme::Semi(), TRUE);
         E.tree = Mk(h, WC_TREEVIEWW, L"", TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS | WS_TABSTOP, ID_TREE, WS_EX_CLIENTEDGE);
+        SendMessageW(E.tree, WM_SETFONT, (WPARAM)theme::Body(), TRUE);
+        TreeView_SetItemHeight(E.tree, S(22));
         E.list = Mk(h, WC_LISTVIEWW, L"", LVS_REPORT | LVS_SHOWSELALWAYS | WS_TABSTOP, ID_LIST, WS_EX_CLIENTEDGE);
         ListView_SetExtendedListViewStyle(E.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP);
         SHFILEINFOW sfi{};
@@ -831,13 +909,23 @@ void OpenOfflineExplorerAt(const std::string& path) {
         const wchar_t* cols[] = {L"Имя", L"Размер", L"Тип", L"Изменён", L"Атрибуты"};
         int cw[] = {S(380), S(100), S(110), S(150), S(80)};
         for (int i = 0; i < 5; ++i) { LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH; c.pszText = (LPWSTR)cols[i]; c.cx = cw[i]; ListView_InsertColumn(E.list, i, &c); }
-        E.status = Mk(h, L"STATIC", L"", SS_LEFT | SS_SUNKEN, ID_STATUS);
+        SendMessageW(E.list, WM_SETFONT, (WPARAM)theme::Body(), TRUE);
+        E.legend = MkLegend(h, ID_LEGEND, {{Tone::Blue, L"папка"}, {Tone::Teal, L"ссылка на папку"}, {Tone::Red, L"файл Windows — удаление с повторным подтверждением"},
+                                          {Tone::Orange, L"карантин WinRepair_Removed"}, {Tone::Gray, L"скрытый / системный"}});
+        E.status = Mk(h, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX | SS_PATHELLIPSIS, ID_STATUS);
+        SendMessageW(E.status, WM_SETFONT, (WPARAM)theme::Semi(), TRUE);
         const wchar_t* bt[] = {L"Открыть", L"Новая папка…", L"Переименовать…", L"Копировать", L"Вырезать", L"Вставить", L"Удалить в карантин", L"Удалить навсегда…", L"Владелец и права…", L"Свойства", L"Обновить", L"Закрыть"};
-        for (int i = 0; i < NB; ++i) E.btn[i] = Mk(h, L"BUTTON", bt[i], BS_PUSHBUTTON | WS_TABSTOP, ID_B0 + i);
+        // синий — просмотр, бирюзовый — буфер обмена, оранжевый — меняет файлы, красный — без возврата, серый — служебное
+        const Tone tones[] = {Tone::Blue, Tone::Orange, Tone::Orange, Tone::Teal, Tone::Teal, Tone::Orange, Tone::Orange, Tone::Red, Tone::Orange, Tone::Blue, Tone::Gray, Tone::Gray};
+        for (int i = 0; i < NB; ++i) E.btn[i] = MkBtn(h, bt[i], ID_B0 + i, tones[i]);
         Layout();
         ShowWindow(h, SW_SHOW);
         FillDrives();
-    } else { ShowWindow(E.wnd, SW_RESTORE); SetForegroundWindow(E.wnd); }
+    } else {
+        ShowWindow(E.wnd, SW_RESTORE);
+        SetForegroundWindow(E.wnd);
+        if (!path.empty()) FillDrives();   // мог открыться новый снимок — он появится в дереве
+    }
     std::string start = path;
     if (start.empty()) { Target t = UiCurrentTarget(); start = t.valid ? t.root : "C:\\"; }
     DWORD a = GetFileAttributesW(W(start).c_str());

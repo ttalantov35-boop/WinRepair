@@ -33,6 +33,20 @@ std::string Ctx::sub(const std::string& name) const {
     return d;
 }
 
+std::string Ctx::dismScratch() const {
+    std::string d = sub("scratch");
+    ULARGE_INTEGER fr{};
+    bool small = GetDiskFreeSpaceExW(W(d).c_str(), &fr, nullptr, nullptr) && fr.QuadPart < (1ull << 30);
+    if (small && !target.online && target.valid && !target.root.empty()) {
+        // WinPE/WinRE: отчёты лежат на RAM-диске X:, а DISM нужно около 1 ГБ — берём папку на диске целевой Windows
+        std::string alt = target.root + (target.root.back() == '\\' ? "" : "\\") + "WinRepair_scratch\\";
+        MakeDirs(alt);
+        if (PathExists(alt)) d = alt;
+    }
+    if (!d.empty() && d.back() == '\\') d.pop_back();   // без завершающей черты внутри кавычек
+    return d;
+}
+
 bool Ctx::needTarget() const {
     if (!target.valid) {
         error("Не выбрана целевая ОС. Выберите установленную Windows в списке «Целевая ОС» (кнопка «Обновить»).");

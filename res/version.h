@@ -2,10 +2,10 @@
 #pragma once
 #define WR_VER_MAJOR 1
 #define WR_VER_MINOR 0
-#define WR_VER_PATCH 4
-#define WR_VERSION_STR "1.0.4"
-#define WR_VERSION_RC  1,0,4,0
-#define WR_VERSION_RCSTR "1.0.4.0"
+#define WR_VER_PATCH 5
+#define WR_VERSION_STR "1.0.5"
+#define WR_VERSION_RC  1,0,5,0
+#define WR_VERSION_RCSTR "1.0.5.0"
 
 // Product identity: change here only (window title, About, exe properties).
 #define WR_PRODUCT   "WinRepair Toolkit"

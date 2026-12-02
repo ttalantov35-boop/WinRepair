@@ -152,6 +152,10 @@ std::string DataDir() {
     return dir;
 }
 
+namespace { const char* volatile g_crashStep = nullptr; }
+void CrashStep(const char* step) { g_crashStep = step; }
+const char* CrashStepNow() { return g_crashStep; }
+
 std::string Stamp() {
     SYSTEMTIME t; GetLocalTime(&t);
     return fmt("%04d%02d%02d_%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);

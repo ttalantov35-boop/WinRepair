@@ -2,6 +2,7 @@
 #include "../win/app.h"
 #include "../core/bsod_catalog.h"
 #include "../core/dumpheader.h"
+#include "../core/kdump.h"
 
 namespace wr {
 
@@ -52,7 +53,8 @@ void ModDump(Ctx& c) {
         Json o = Json::object();
         o.set("DumpPath", d);
         std::vector<uint8_t> head;
-        ReadBytes(d, head, 0x1000);
+        bool mini = d.find("\\Minidump\\") != std::string::npos;
+        ReadBytes(d, head, mini ? (64u << 20) : 0x1000);   // малый дамп — целиком: список драйверов и стек
         DumpInfo di = parseDumpHeader(head.data(), head.size());
         std::string name = d.substr(d.find_last_of('\\') + 1);
         if (di.ok) {
@@ -64,6 +66,20 @@ void ModDump(Ctx& c) {
                 c.info(std::string(en ? "   first step: " : "   первый шаг: ") + (en ? ce->stepsEn : ce->steps) + (en ? "; important: " : "; важно: ") + (en ? ce->importantEn : ce->important)); }
             o.set("HeaderOk", true).set("Kind", di.kind).set("BugCheckCode", fmt("0x%X", di.bugcheck)).set("BugCheckName", ce ? ce->name : "");
             sec.rows.push_back({name, fmt("0x%X %s", di.bugcheck, ce ? ce->name : "") + (ce ? std::string(" — ") + (CurrentLang() == Lang::EN ? ce->whatEn : ce->what) + (CurrentLang() == Lang::EN ? ". First step: " : ". Первый шаг: ") + (CurrentLang() == Lang::EN ? ce->stepsEn : ce->steps) : std::string())});
+            if (mini) {   // вероятный драйвер без отладчика: адрес сбоя, место остановки, стек вызовов
+                KDumpCrash kc = ParseKernelMinidump(head.data(), head.size());
+                if (!kc.ok || !kc.addrs) c.warn("   драйвер без отладчика не определён: " + (kc.ok ? std::string("адреса драйверов в дампе не распознаны") : kc.error));
+                else if (const KDumpCandidate* k = kc.culprit()) {
+                    std::string also;
+                    for (const auto& x : kc.cands) if (&x != k) also += (also.empty() ? "" : ", ") + x.name;
+                    std::string line = "вероятный драйвер (без отладчика): " + k->name + " — " + k->how +
+                                       (k->core ? std::string(" (только ядро Windows: вероятны оборудование, память или драйвер вне стека)") : std::string()) +
+                                       (also.empty() ? std::string() : "; также: " + also);
+                    (k->core ? c.info("   " + line) : c.warn("   " + line));
+                    o.set("ProbableDriver", k->name).set("ProbableDriverHow", k->how);
+                    sec.rows.push_back({name + " — драйвер", k->name + " (" + k->how + ")"});
+                }
+            }
         } else {
             c.warn(name + ": заголовок не распознан — " + di.error);
             o.set("HeaderOk", false).set("Error", di.error);

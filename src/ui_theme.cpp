@@ -120,6 +120,7 @@ COLORREF Accent(Cat c) {
         case Cat::Exit: return RGB(201, 42, 42);
         case Cat::Lang: return RGB(112, 72, 232);
         case Cat::Help: return RGB(18, 140, 90);
+        case Cat::Mode: return RGB(28, 84, 160);
         case Cat::Header: return RGB(255, 255, 255);
         default: return RGB(110, 120, 140);
     }
@@ -142,7 +143,7 @@ void DrawButton(const DRAWITEMSTRUCT* d, Cat c, bool hover, HBRUSH underBrush) {
 
     // Кнопки заголовка (язык, справка, выход) — залитые цветом; остальные — светлая заливка цвета раздела,
     // толстая цветная рамка и цветная полоса слева: раздел виден сразу, кнопку легко найти глазами.
-    bool filled = (c == Cat::Header || c == Cat::Exit || c == Cat::Lang || c == Cat::Help);
+    bool filled = (c == Cat::Header || c == Cat::Exit || c == Cat::Lang || c == Cat::Help || c == Cat::Mode);
     HBRUSH under = filled ? nullptr : (underBrush ? underBrush : BgBrush());
     if (under) FillRect(dc, &r, under);
 
@@ -152,7 +153,7 @@ void DrawButton(const DRAWITEMSTRUCT* d, Cat c, bool hover, HBRUSH underBrush) {
         fill = Blend(base, RGB(255, 255, 255), down ? 34 : hover ? 26 : 14);
         border = Blend(base, RGB(255, 255, 255), 40);
         txt = RGB(255, 255, 255);
-    } else if (c == Cat::Exit || c == Cat::Lang || c == Cat::Help) {
+    } else if (c == Cat::Exit || c == Cat::Lang || c == Cat::Help || c == Cat::Mode) {
         fill = down ? Blend(acc, RGB(0, 0, 0), 25) : hover ? Blend(acc, RGB(255, 255, 255), 14) : acc;
         border = Blend(acc, RGB(0, 0, 0), 25);
         txt = RGB(255, 255, 255);

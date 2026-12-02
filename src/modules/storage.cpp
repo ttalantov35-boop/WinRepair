@@ -6,6 +6,8 @@
 
 #include <cstddef>
 
+#include "../core/health_watch.h"
+
 namespace wr {
 
 namespace {
@@ -207,6 +209,65 @@ std::vector<DiskInfo> CollectDisks() {
         v.push_back(d);
     }
     return v;
+}
+
+// Быстрый замер здоровья одного диска (слежение во время снятия образа, src/core/health_watch.h).
+// Только запросы состояния (IOCTL / SMART READ DATA) — на носитель ничего не пишется.
+bool hw::DiskHealthRead(int disk, hw::Sample& s) {
+    s = hw::Sample();
+    bool rw = false;
+    HANDLE h = OpenDisk(disk, &rw);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    std::vector<uint8_t> b;
+    DWORD ret = 0;
+    int bus = 0;
+    if (QueryProp(h, StorageDeviceProperty, b, &ret)) bus = (int)((STORAGE_DEVICE_DESCRIPTOR*)b.data())->BusType;
+    if (bus == 17) s.ssd = true;
+    else if (QueryProp(h, StorageDeviceSeekPenaltyProperty, b, &ret) && ret >= sizeof(DEVICE_SEEK_PENALTY_DESCRIPTOR))
+        s.ssd = ((DEVICE_SEEK_PENALTY_DESCRIPTOR*)b.data())->IncursSeekPenalty == 0;
+    STORAGE_PREDICT_FAILURE pf{};
+    if (DeviceIoControl(h, IOCTL_STORAGE_PREDICT_FAILURE, nullptr, 0, &pf, sizeof pf, &ret, nullptr) && pf.PredictFailure) s.predict = true;
+    if (bus == 17) {
+        uint8_t log[512];
+        if (NvmeHealth(h, log)) {
+            unsigned kelvin = log[1] | (log[2] << 8);
+            if (kelvin > 273) s.temp = (int)kelvin - 273;
+            s.critical = log[0] & 0x1F;
+            s.media = (long long)LE64(log + 160);
+        }
+    } else if (rw && (bus == 3 || bus == 11 || bus == 1 || bus == 8)) {   // как в CollectDisks: через USB-переходники SMART не посылается
+        uint8_t a[512];
+        if (SataSmart(h, a)) {
+            for (int i = 0; i < 30; ++i) {
+                const uint8_t* e = a + 2 + i * 12;
+                int id = e[0];
+                if (!id) continue;
+                long long raw = (long long)(e[5] | (e[6] << 8) | ((uint32_t)e[7] << 16) | ((uint32_t)e[8] << 24));
+                if ((id == 194 || id == 190) && s.temp < 0 && e[5] > 0 && e[5] < 120) s.temp = e[5];
+                else if (id == 5) s.realloc = raw;
+                else if (id == 197) s.pending = raw;
+                else if (id == 198) s.uncorr = raw;
+            }
+        }
+    }
+    // Температура средствами Windows 10+ (StorageDeviceTemperatureProperty = 52): часто работает и там, где SMART
+    // недоступен; заодно — порог предупреждения самого диска.
+    {
+        STORAGE_PROPERTY_QUERY q{};
+        q.PropertyId = (STORAGE_PROPERTY_ID)52;
+        q.QueryType = PropertyStandardQuery;
+        uint8_t o[256] = {};
+        DWORD r = 0;
+        if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, o, sizeof o, &r, nullptr) && r >= 32) {
+            short warnT = (short)(o[10] | (o[11] << 8));
+            unsigned count = o[12] | (o[13] << 8);
+            short t0 = (short)(o[26] | (o[27] << 8));   // TemperatureInfo[0].Temperature
+            if (warnT > 0 && warnT < 120) s.devWarn = warnT;
+            if (count >= 1 && s.temp < 0 && t0 > 0 && t0 < 120) s.temp = t0;
+        }
+    }
+    CloseHandle(h);
+    return s.any();
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -341,8 +341,14 @@ std::string HelpTopicForWindowImpl(HWND w) {
         {L"WRWinPeBuild", "winpe"}, {L"WRWinRE", "winre"}, {L"WRRegistry", "registry"}, {L"WRRegFind", "registry"},
         {L"WRBcd", "bcd"}, {L"WRAutoruns", "autoruns"}, {L"WRApps", "apps"}, {L"WRExplorer", "explorer"},
         {L"WRFixes", "fixes"}, {L"WRStorage", "bitlocker"}, {L"WRTriage", "triage"}, {L"WRPlaybooks", "playbooks"},
-        {L"WinRepairCatalog", "catalog"}, {L"WRBsod", "bsod"}, {L"WRPwd", "password"}, {L"WRPart", "partition"},
+        {L"WinRepairCatalog", "catalog"}, {L"WRBsod", "bsod"}, {L"WRPwd", "password"}, {L"WRPart", "partition"}, {L"WRUndelete", "undelete"}, {L"WRShadow", "shadows"}, {L"WRRescueGuide", "rescueguide"}, {L"WRProf", "profiles"}, {L"WRUpd", "updates"}, {L"WRSvc", "services"}, {L"WRSymptoms", "triage"}, {L"WRChanged", "changed"}, {L"WRFind", "find"}, {L"WRAcct", "accounts"}, {L"WRSysInfo", "sysinfo"},
     };
+    if (!_wcsicmp(cn, L"WRSysRep")) {   // одно окно на четыре кнопки: раздел — по открытой вкладке окна
+        static const char* tabs[] = {"esp", "shell", "print", "memtest"};
+        HWND tc = FindWindowExW(top, nullptr, WC_TABCONTROLW, nullptr);
+        int t = tc ? TabCtrl_GetCurSel(tc) : 0;
+        return tabs[t >= 0 && t < 4 ? t : 0];
+    }
     for (auto& e : map) if (!_wcsicmp(cn, e.cls)) return e.topic;
     return "";
 }

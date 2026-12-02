@@ -8,7 +8,7 @@ namespace ui {
 namespace {
 
 enum { ID_DISK = 7501, ID_LIST, ID_WARN, ID_HEAD, ID_MAP, ID_STATUS, ID_B0 = 7520, ID_LEGEND = 7560 };
-enum { B_CREATE, B_DELETE, B_FORMAT, B_LETTER, B_ACTIVE, B_SHRINK, B_EXTEND, B_CONVERT, B_REFRESH, B_CLOSE, B_COUNT };
+enum { B_CREATE, B_DELETE, B_FORMAT, B_LETTER, B_ACTIVE, B_SHRINK, B_EXTEND, B_CONVERT, B_BACKUP, B_RESTORE, B_REFRESH, B_CLOSE, B_COUNT };
 
 struct St {
     HWND wnd = nullptr, combo, list, warn, head, map, status, legend, btn[B_COUNT];
@@ -435,6 +435,53 @@ void DoConvert() {
     Start(L("Конвертация диска", "Convert disk"), [disk, toGpt](Ctx& c) { PartConvert(c, disk, toGpt); });
 }
 
+// Копия таблицы разделов вручную (перед операциями она делается сама).
+void DoBackup() {
+    if (Busy()) return;
+    PartDisk* d = CurDisk();
+    if (!d) return;
+    int disk = d->number;
+    Start(L("Копия таблицы разделов", "Partition table backup"), [disk](Ctx& c) {
+        std::string path;
+        PartBackup(c, disk, "Сохранено вручную", path);
+    });
+}
+
+// Восстановить таблицу разделов выбранного диска из файла копии.
+void DoRestore() {
+    if (Busy()) return;
+    PartDisk* d = CurDisk();
+    if (!d) return;
+    wchar_t file[MAX_PATH] = L"";
+    std::wstring filter = TrW(L"Копия таблицы разделов (*.wrpt)") + std::wstring(L"\0*.wrpt\0", 8) + TrW(L"Все файлы") + std::wstring(L"\0*.*\0\0", 6);
+    std::wstring dir = WRaw(PartBackupDefaultDir());
+    OPENFILENAMEW o{};
+    o.lStructSize = sizeof o;
+    o.hwndOwner = Q.wnd;
+    o.lpstrFilter = filter.c_str();
+    o.lpstrFile = file;
+    o.nMaxFile = MAX_PATH;
+    if (IsDir(PartBackupDefaultDir())) o.lpstrInitialDir = dir.c_str();
+    o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&o)) return;
+    std::string path = U(file), text, err;
+    bool can = false;
+    SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    bool ok = PartBackupInfo(path, d->number, text, can, err);
+    SetCursor(LoadCursor(nullptr, IDC_ARROW));
+    if (!ok) { MessageBoxW(Q.wnd, W(err).c_str(), L"Восстановить таблицу разделов", MB_OK | MB_ICONERROR); return; }
+    if (!can) {
+        MessageBoxW(Q.wnd, (WRaw(text) + L"\n\n" + TrW(L"Эта копия не от выбранного диска — восстановление невозможно. Выберите в списке нужный диск или другую копию.")).c_str(),
+                    L"Восстановить таблицу разделов", MB_OK | MB_ICONERROR);
+        return;
+    }
+    std::wstring body = WRaw(text) + L"\n\n" +
+                        TrW(L"Записать эту таблицу разделов на диск? Тома диска на время записи будут отключены; текущая разметка сначала сохранится в новую копию — так восстановление тоже можно отменить. Восстанавливается только разметка: форматирование, сжатие и расширение файловой системы этим не отменяются.");
+    if (!Confirm(body, true)) return;
+    int disk = d->number;
+    Start(L("Восстановление таблицы разделов", "Restore partition table"), [disk, path](Ctx& c) { PartRestore(c, disk, path); });
+}
+
 void ShowOpsMenu(LPARAM lp) {
     POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
     if (lp == (LPARAM)-1) { RECT r; GetWindowRect(Q.list, &r); pt = {r.left + 24, r.top + 48}; }
@@ -449,6 +496,9 @@ void ShowOpsMenu(LPARAM lp) {
     add(B_EXTEND, L"Расширить…");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     add(B_CONVERT, L"Конвертировать GPT/MBR…");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    add(B_BACKUP, L"Сохранить копию таблицы разделов");
+    add(B_RESTORE, L"Восстановить таблицу из копии…");
     add(B_REFRESH, L"Обновить");
     SetForegroundWindow(Q.wnd);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, Q.wnd, nullptr);
@@ -460,24 +510,66 @@ void Layout() {
     RECT rc;
     GetClientRect(Q.wnd, &rc);
     int W_ = rc.right, H = rc.bottom, m = S(8), y = m, bh = S(30);
-    Place(Q.warn, m, y, W_ - 2 * m, S(40));
-    y += S(46);
+    Place(Q.warn, m, y, W_ - 2 * m, S(56));
+    y += S(62);
     Place(Q.combo, m, y, W_ - 2 * m, S(320));
     y += S(38);
     Place(Q.head, m, y, W_ - 2 * m, S(28));
     y += S(32);
     Place(Q.map, m, y, W_ - 2 * m, S(34));
     y += S(40);
-    int rows = 2, gridH = rows * (bh + S(6));
-    int listH = H - y - m - S(22) - S(22) - gridH - S(10);
+    // кнопки — по ширине надписи (длинные «Сохранить копию таблицы», «Восстановить таблицу из копии…» не обрезаются):
+    // раскладка по рядам, в каждом ряду кнопки растягиваются на всю ширину окна
+    int avail = W_ - 2 * m, gap = S(6), pad = S(34);
+    std::vector<int> need(B_COUNT);
+    {
+        HDC dc = GetDC(Q.wnd);
+        HFONT f = (HFONT)SendMessageW(Q.btn[0], WM_GETFONT, 0, 0);
+        static HFONT bold = nullptr;   // меряем жирным начертанием — оно шире, так надпись влезет при любом оформлении кнопки
+        if (!bold) {
+            LOGFONTW lf{};
+            GetObjectW(f ? f : g_ui.font, sizeof lf, &lf);
+            lf.lfWeight = FW_BOLD;
+            bold = CreateFontIndirectW(&lf);
+        }
+        HGDIOBJ old = SelectObject(dc, bold ? bold : (f ? f : g_ui.font));
+        for (int i = 0; i < B_COUNT; ++i) {
+            wchar_t t[256] = L"";
+            GetWindowTextW(Q.btn[i], t, 256);
+            SIZE sz{};
+            GetTextExtentPoint32W(dc, t, lstrlenW(t), &sz);
+            need[i] = std::min(avail, std::max(S(110), (int)sz.cx + pad));
+        }
+        SelectObject(dc, old);
+        ReleaseDC(Q.wnd, dc);
+    }
+    std::vector<std::vector<int>> rowsOf(1);
+    int used = 0;
+    for (int i = 0; i < B_COUNT; ++i) {
+        int w = need[i] + (rowsOf.back().empty() ? 0 : gap);
+        if (!rowsOf.back().empty() && used + w > avail) { rowsOf.emplace_back(); used = 0; w = need[i]; }
+        rowsOf.back().push_back(i);
+        used += w;
+    }
+    int rows = (int)rowsOf.size(), gridH = rows * (bh + gap);
+    int listH = H - y - m - S(22) - S(22) - gridH - S(10) - S(16);   // предупреждение — в две строки
     Place(Q.list, m, y, W_ - 2 * m, std::max(S(120), listH));
     y += std::max(S(120), listH) + S(4);
     Place(Q.legend, m, y, W_ - 2 * m, S(18));
     y += S(22);
     Place(Q.status, m, y, W_ - 2 * m, S(20));
     y += S(24);
-    int cols = 6, bw = (W_ - 2 * m - (cols - 1) * S(6)) / cols;
-    for (int i = 0; i < B_COUNT; ++i) Place(Q.btn[i], m + (i % cols) * (bw + S(6)), y + (i / cols) * (bh + S(6)), bw, bh);
+    for (int r = 0; r < rows; ++r) {
+        const std::vector<int>& row = rowsOf[(size_t)r];
+        int sum = 0;
+        for (int i : row) sum += need[(size_t)i];
+        int extra = avail - sum - gap * ((int)row.size() - 1), x = m;
+        for (size_t k = 0; k < row.size(); ++k) {
+            int w = need[(size_t)row[k]] + (extra > 0 ? extra / (int)row.size() + (k + 1 == row.size() ? extra % (int)row.size() : 0) : 0);
+            Place(Q.btn[row[k]], x, y + r * (bh + gap), w, bh);
+            x += w + gap;
+        }
+    }
 }
 
 LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
@@ -510,6 +602,8 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                     case B_SHRINK: DoShrink(); break;
                     case B_EXTEND: DoExtend(); break;
                     case B_CONVERT: DoConvert(); break;
+                    case B_BACKUP: DoBackup(); break;
+                    case B_RESTORE: DoRestore(); break;
                     case B_REFRESH: Scan(); break;
                     case B_CLOSE: DestroyWindow(h); break;
                 }
@@ -535,13 +629,13 @@ void OpenPartitionToolImpl() {
     if (Q.wnd) { ShowWindow(Q.wnd, SW_RESTORE); SetForegroundWindow(Q.wnd); return; }
     RegisterOnce(L"WRPart", Proc);
     Q = St();
-    Q.wnd = CreateWindowExW(0, L"WRPart", L"Разделы диска (diskpart) — все операции необратимы (F1 — справка)", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+    Q.wnd = CreateWindowExW(0, L"WRPart", L"Разделы диска (diskpart) — перед каждой операцией сохраняется копия таблицы разделов (F1 — справка)", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                             CW_USEDEFAULT, CW_USEDEFAULT, S(1160), S(800), g_ui.main, nullptr, GetModuleHandleW(nullptr), nullptr);
     HWND h = Q.wnd;
     Q.warn = Mk(h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, ID_WARN);
     SetWindowTextW(Q.warn, WRaw(EN()
-        ? "  For advanced users. Operations are IRREVERSIBLE — there is NO undo and data cannot be recovered. Pick the correct disk (check model, size, serial). Best run from WinPE/WinRE."
-        : "  Для продвинутых пользователей. Операции НЕОБРАТИМЫ — отмены нет, данные не восстановить. Выбирайте правильный диск (сверяйте модель, размер, серийный номер). Лучше запускать из WinPE/WinRE.").c_str());
+        ? "  For advanced users. Pick the correct disk (check model, size, serial); best run from WinPE/WinRE. Before every operation a copy of the partition table is saved: a deleted partition or a cleaned disk can be returned with \"Restore table from backup…\". Formatting CANNOT be undone."
+        : "  Для продвинутых пользователей. Выбирайте правильный диск (сверяйте модель, размер, серийный номер); лучше запускать из WinPE/WinRE. Перед каждой операцией сохраняется копия таблицы разделов: удалённый раздел или очищенный диск можно вернуть кнопкой «Восстановить таблицу из копии…». Форматирование отменить НЕЛЬЗЯ.").c_str());
     Q.combo = Mk(h, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, ID_DISK);
     SendMessageW(Q.combo, WM_SETFONT, (WPARAM)MedBold(), TRUE);
     Q.head = Mk(h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, ID_HEAD);
@@ -556,11 +650,11 @@ void OpenPartitionToolImpl() {
     for (int i = 0; i < 8; ++i) { LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH; c.pszText = (LPWSTR)cols[i]; c.cx = cw[i]; ListView_InsertColumn(Q.list, i, &c); }
     Q.legend = MkLegend(h, ID_LEGEND, {{Tone::Blue, L"системный (EFI/MSR/восстановление)"}, {Tone::Orange, L"активный"}, {Tone::Gray, L"свободно"}});
     Q.status = Mk(h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, ID_STATUS);
-    SetWindowTextW(Q.status, WRaw(EN() ? "Right-click a row for the operations menu. Click the bar to select. All operations are irreversible."
-                                       : "Правый клик по строке — меню операций. Клик по полосе — выбрать раздел. Все операции необратимы.").c_str());
+    SetWindowTextW(Q.status, WRaw(EN() ? "Right-click a row for the operations menu. Click the bar to select. Partition table backups are kept in the PartBackups folder next to the program."
+                                       : "Правый клик по строке — меню операций. Клик по полосе — выбрать раздел. Копии таблицы разделов — в папке PartBackups рядом с программой.").c_str());
     const wchar_t* bt[] = {L"Создать раздел…", L"Удалить раздел…", L"Форматировать…", L"Буква…", L"Активный (MBR)…", L"Сжать / Разделить…",
-                           L"Расширить…", L"Конвертировать GPT/MBR…", L"Обновить", L"Закрыть"};
-    Tone tn[] = {Tone::Orange, Tone::Red, Tone::Orange, Tone::Orange, Tone::Orange, Tone::Orange, Tone::Orange, Tone::Red, Tone::Gray, Tone::Gray};
+                           L"Расширить…", L"Конвертировать GPT/MBR…", L"Сохранить копию таблицы", L"Восстановить таблицу из копии…", L"Обновить", L"Закрыть"};
+    Tone tn[] = {Tone::Orange, Tone::Red, Tone::Orange, Tone::Orange, Tone::Orange, Tone::Orange, Tone::Orange, Tone::Red, Tone::Green, Tone::Teal, Tone::Gray, Tone::Gray};
     for (int i = 0; i < B_COUNT; ++i) Q.btn[i] = MkBtn(h, bt[i], ID_B0 + i, tn[i]);
     Layout();
     ShowWindow(h, SW_SHOW);

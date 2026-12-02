@@ -18,6 +18,8 @@ struct SamAccount {
     bool microsoft = false;   // похоже на учётную запись Microsoft (офлайн-сброс ненадёжен)
     bool builtinAdmin = false; // RID 500 — встроенный Администратор
     bool guest = false;        // RID 501 — Гость
+    bool pwdNoExpire = false;  // ACB_PWNOEXP — пароль не истекает
+    bool admin = false;        // участник группы «Администраторы» (SamAdminRids)
 };
 
 // Прочитать локальные учётные записи из SAM выбранной (офлайн) Windows. Только чтение.
@@ -30,10 +32,15 @@ enum class SamOp {
     Enable,             // включить учётную запись
     Unlock,             // снять блокировку
     BlankEnableUnlock,  // снять пароль + включить + разблокировать (для забытого пароля)
+    Disable,            // отключить учётную запись
 };
 
 // Выполнить операцию op над учётной записью rid в SAM цели c.target.
 // Запускается заданием (UiStartJob): пишет ход в журнал, новый пароль не задаётся и не логируется.
 bool SamApply(Ctx& c, unsigned rid, SamOp op, std::string& err);
+
+// RID локальных учётных записей — участников группы «Администраторы» (S-1-5-32-544) офлайн-Windows; только чтение.
+// others — SID участников не с этого компьютера (доменные группы и т. п.).
+bool SamAdminRids(const Target& t, std::vector<unsigned>& rids, std::vector<std::string>& others, std::string& err);
 
 }  // namespace wr

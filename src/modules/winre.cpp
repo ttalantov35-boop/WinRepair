@@ -329,6 +329,35 @@ static void TakeOwnFull(Ctx& c, const std::string& path) {
     SetFileAttributesW(W(path).c_str(), FILE_ATTRIBUTE_NORMAL);
 }
 
+// Плитка WinRepair в штатном меню WinRE («Поиск и устранение неисправностей»): официальный механизм Microsoft —
+// инструмент и WinREConfig.xml в \sources\recovery\tools образа. Создаются только НОВЫЕ файлы, поэтому это работает
+// и там, где RecEnv.exe и winpeshl.ini образа защищены (0x780). Запасной вход, если WinRepair не стартовал первым.
+// Рабочее место на диске X: (RAM-диск WinPE). У стандартного WinPE оно 32 МБ: копия куста SOFTWARE,
+// временные файлы DISM и журналы его быстро заполняют, и среда начинает закрывать программы. Ставим 512 МБ
+// (максимум DISM; память берётся только по мере записи). Ошибка не критична — остаётся значение образа.
+// Для winre.wim не вызывается: подключённый WinRE не обслуживается DISM (0xC1510114), а его реестр закрыт (0x780).
+static void SetPeScratchSpace(Ctx& c, const std::string& dism, const std::string& mnt) {
+    ProcResult r = c.run("DISM /Set-ScratchSpace", dism + " /Image:\"" + NoSlash(mnt) + "\" /Set-ScratchSpace:512", 300);
+    if (r.started && r.exitCode == 0) c.info("Диск X: в этой среде: 512 МБ рабочего места (DISM /Set-ScratchSpace).");
+    else c.warn("Не удалось задать размер диска X: (DISM /Set-ScratchSpace) — останется значение образа (обычно 32 МБ).");
+}
+
+bool AddWinReTile(Ctx& c, const std::string& mnt, const std::string& exeSrc) {
+    std::string tools = mnt + "sources\\recovery\\tools\\";
+    MakeDirs(tools);
+    int tf = 0;
+    bool toolOk = CopyFileW(W(exeSrc).c_str(), W(tools + "WinRepair.exe").c_str(), FALSE) && PathExists(tools + "WinRepair.exe");
+    if (IsDir(ExeDir() + "Playbooks")) CopyTree(NoSlash(ExeDir() + "Playbooks"), NoSlash(tools + "Playbooks"), tf, c.cancel);
+    if (IsDir(ExeDir() + "Lang")) CopyTree(NoSlash(ExeDir() + "Lang"), NoSlash(tools + "Lang"), tf, c.cancel);
+    WriteText(tools + "WinRepair.ini", CurrentLang() == Lang::EN ? "lang=en\r\n" : "lang=ru\r\n", false);
+    WriteText(tools + "WinRepair.winre", "WinRepair shell marker\r\n", false);
+    bool cfgOk = WriteText(tools + "WinREConfig.xml",
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<!-- WinREConfig.xml -->\r\n<Recovery>\r\n  <RecoveryTools>\r\n    <RelativeFilePath>WinRepair.exe</RelativeFilePath>\r\n  </RecoveryTools>\r\n</Recovery>\r\n", false);
+    if (toolOk && cfgOk) c.info("В меню WinRE добавлена плитка WinRepair: после выбора языка откройте «Поиск и устранение неисправностей» — WinRepair стоит рядом со штатными средствами.");
+    else c.warn("Не удалось добавить плитку WinRepair в меню WinRE (" + ErrMsg(GetLastError()) + "). Запуск остаётся через командную строку: winrepair.");
+    return toolOk && cfgOk;
+}
+
 void JobBuildWinRepairRE(Ctx& c, const std::string& store, const std::string& srcWim) {
     c.info("=== Создание «Windows RE + WinRepair» ===");
     if (!c.needTarget()) return;
@@ -385,6 +414,8 @@ void JobBuildWinRepairRE(Ctx& c, const std::string& store, const std::string& sr
         if (!PathExists(sys)) { c.error("В смонтированном образе нет Windows\\System32."); break; }
         if (!CopyFileW(W(exeSrc).c_str(), W(sys + "WinRepair.exe").c_str(), FALSE)) { c.error("Не удалось скопировать WinRepair.exe в образ: " + ErrMsg(GetLastError())); break; }
         WriteText(sys + "WinRepair.winre", "WinRepair shell marker\r\n", false);
+        // запасной вход: плитка в меню WinRE и команда «winrepair» в командной строке (exe лежит в System32)
+        AddWinReTile(c, mnt, exeSrc);
 
         // Запуск первым при ЛЮБОМ способе старта WinRE: подменяем RecEnv.exe на WinRepair,
         // оригинал сохраняем рядом как RecEnvOrig.exe (его запускает кнопка «Выйти в штатное меню WinRE»).
@@ -1373,21 +1404,7 @@ void JobBuildWinPE(Ctx& c, const std::string& destIn, int baseMode, const std::s
         c.detail(std::string("Язык программы в WinPE: ") + (CurrentLang() == Lang::EN ? "English" : "русский") + " (WinRepair.ini).");
         if (baseWinre) {
             WriteText(sys + "WinRepair.winre", "WinRepair shell marker\r\n", false);
-            // Плитка WinRepair в штатном меню WinRE («Устранение неполадок»), официальный механизм Microsoft:
-            // инструмент и WinREConfig.xml в \sources\recovery\tools. Создаются только НОВЫЕ файлы —
-            // RecEnv.exe в этом образе недоступен ни для чтения, ни для переименования, ни для перезаписи (0x780).
-            std::string tools = mnt + "sources\\recovery\\tools\\";
-            MakeDirs(tools);
-            int tf = 0;
-            bool toolOk = CopyOne(c, exeSrc, tools + "WinRepair.exe", false) && PathExists(tools + "WinRepair.exe");
-            if (IsDir(ExeDir() + "Playbooks")) CopyTree(NoSlash(ExeDir() + "Playbooks"), NoSlash(tools + "Playbooks"), tf, c.cancel);
-            if (IsDir(ExeDir() + "Lang")) CopyTree(NoSlash(ExeDir() + "Lang"), NoSlash(tools + "Lang"), tf, c.cancel);
-            WriteText(tools + "WinRepair.ini", CurrentLang() == Lang::EN ? "lang=en\r\n" : "lang=ru\r\n", false);
-            WriteText(tools + "WinRepair.winre", "WinRepair shell marker\r\n", false);
-            bool cfgOk = WriteText(tools + "WinREConfig.xml",
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<!-- WinREConfig.xml -->\r\n<Recovery>\r\n  <RecoveryTools>\r\n    <RelativeFilePath>WinRepair.exe</RelativeFilePath>\r\n  </RecoveryTools>\r\n</Recovery>\r\n", false);
-            if (toolOk && cfgOk) c.info("В меню WinRE добавлена плитка WinRepair: после выбора языка откройте «Поиск и устранение неисправностей» — WinRepair стоит рядом со штатными средствами.");
-            else c.warn("Не удалось добавить плитку WinRepair в меню WinRE (" + ErrMsg(GetLastError()) + "). Запуск остаётся через командную строку: winrepair.");
+            AddWinReTile(c, mnt, exeSrc);
         }
         // Восстановление системы: rstrui и компоненты из РАБОТАЮЩЕЙ Windows (в базовом WinPE их нет).
         // Копируем только отсутствующие файлы: в образе на базе winre.wim они уже есть.
@@ -1420,6 +1437,10 @@ void JobBuildWinPE(Ctx& c, const std::string& destIn, int baseMode, const std::s
             c.info("Автозапуск: winpeshl.ini → wpeinit → WinRepair (программа запустится первой).");
         else
             c.warn("winpeshl.ini в этом образе защищён от перезаписи (0x780) — автозапуск первой не гарантирован. Для гарантированного автозапуска соберите флешку на базе ADK WinPE или установочного образа Windows.");
+        if (baseWinre)
+            c.info("Диск X: в среде на базе winre.wim остаётся стандартным (32 МБ): настройки подключённого WinRE не меняются (DISM отвечает 0xC1510114). "
+                   "Это не мешает: крупные копии (кусты реестра, временные файлы DISM) программа в WinPE кладёт на диск проверяемой Windows.");
+        else SetPeScratchSpace(c, dism, mnt);
         injected = true;
     } while (false);
 

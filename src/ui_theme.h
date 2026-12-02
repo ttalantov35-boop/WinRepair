@@ -18,7 +18,8 @@ enum class Cat {
     Header,   // translucent white on the dark header
     Exit,     // red     - leave the program
     Lang,     // violet  - interface language (header)
-    Help      // green   - help (header)
+    Help,     // green   - help (header)
+    Mode      // dark blue - "Mode: expert" button (filled)
 };
 
 void Init(int dpi);

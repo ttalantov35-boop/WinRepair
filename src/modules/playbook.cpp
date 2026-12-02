@@ -1,4 +1,5 @@
 #include "playbook.h"
+#include "updates.h"
 #include "../ui_tools.h"
 
 namespace wr {
@@ -99,7 +100,55 @@ std::vector<std::string> Lines(const std::string& s) {
     return v;
 }
 
-std::string DefaultRisk(const std::string& type) { return (type == "cmd" || type == "catalog" || type == "fix") ? "changing" : "safe"; }
+std::string DefaultRisk(const std::string& type) { return (type == "cmd" || type == "catalog" || type == "fix" || type == "update") ? "changing" : "safe"; }
+
+// Шаг type=update: удалить последнее обновление / отменить отложенные операции / поставить паузу.
+// remove-latest и revert-pending сами показывают, что нашли, и спрашивают подтверждение (в сценарии — confirm = no);
+// если удалять или отменять нечего — шаг успешен и сценарий идёт дальше.
+bool RunUpdateStep(Ctx& c, const PbStep& st) {
+    std::string action = pbLower(st.get("action")), err;
+    if (!c.target.valid) { c.error("Целевая Windows не выбрана."); return false; }
+    if (action == "remove-latest") {
+        std::vector<UpdPkg> pk;
+        if (!UpdatesScan(c.target, pk, err)) { c.error(err); return false; }
+        const UpdPkg* best = nullptr;
+        for (const auto& p : pk)
+            if (p.removable && (p.kind == UpdKind::Lcu || p.kind == UpdKind::Kb || p.kind == UpdKind::DotNet) && (!best || p.installed > best->installed)) best = &p;
+        if (!best) { c.info("Удаляемых обновлений (накопительных, KB, .NET) не найдено — шаг пропущен."); return true; }
+        std::string label = best->kb.empty() ? best->name : best->kb;
+        std::string when = best->installed ? FileTimeStr(best->installed) : Tr("дата неизвестна");
+        c.info("Последнее обновление: " + label + " (" + when + "), пакет " + best->name);
+        std::string q = Tr("Целевая Windows: ") + c.target.label + "\n" + Tr("Последнее обновление: ") + label + " (" + when + ")\n" + Tr("Пакет: ") + best->name + "\n\n" +
+                        Tr("Если Windows перестала загружаться после этой даты — удалите обновление (DISM /Remove-Package). "
+                           "Кнопкой «Отменить изменения сеанса» удаление не отменяется — обновление можно только установить заново. Удалить?");
+        if (!UiConfirm(W(q), 2)) { c.warn("Удаление обновления пропущено (не подтверждено)."); return true; }
+        if (!UpdateRemove(c, best->name, err)) { c.error(err); return false; }
+        return true;
+    }
+    if (action == "revert-pending") {
+        UpdStatus s = UpdatesStatus(c.target);
+        if (!s.pendingXml && !s.rebootPending && !s.packagesPending) { c.info("Отложенных операций обслуживания нет — шаг пропущен."); return true; }
+        std::string what = std::string(s.pendingXml ? "pending.xml; " : "") + (s.rebootPending ? "RebootPending; " : "") + (s.packagesPending ? "PackagesPending; " : "");
+        c.warn("Есть отложенные операции: " + what);
+        if (!UiConfirm(W(Tr("Есть незавершённые операции обслуживания: ") + what + "\n\n" +
+                         Tr("Отменить их (DISM /RevertPendingActions, pending.xml переименовывается)? Частая причина цикла «Отмена изменений» и зависания при загрузке.")), 2)) {
+            c.warn("Отмена отложенных операций пропущена (не подтверждено).");
+            return true;
+        }
+        Ctx sc = c;
+        sc.opt.fixIds = {16};
+        ModFixes(sc);
+        return true;
+    }
+    if (action == "pause") {
+        int days = atoi(st.get("days", "7").c_str());
+        if (!UpdatesPause(c, days, err)) { c.error(err); return false; }
+        c.ok(fmt("Обновления Windows приостановлены на %d дн. — удалённое обновление не установится снова сразу.", days));
+        return true;
+    }
+    c.error("Неизвестное действие шага update: " + action);
+    return false;
+}
 
 }  // namespace
 
@@ -151,7 +200,7 @@ std::string PlaybookPlan(const Playbook& pb) {
         ++n;
         std::string ty = st.get("type"), risk = st.get("risk", DefaultRisk(ty));
         std::string what = st.get("title");
-        if (what.empty()) what = ty == "cmd" || ty == "cmdcheck" ? st.get("run") : ty == "catalog" ? "команда каталога №" + st.get("no") : ty == "fix" ? "исправления " + st.get("ids") : ty == "message" ? truncUtf8(st.get("text"), 70) : st.get("name", st.get("check", st.get("prompt", st.get("text"))));
+        if (what.empty()) what = ty == "cmd" || ty == "cmdcheck" ? st.get("run") : ty == "catalog" ? "команда каталога №" + st.get("no") : ty == "fix" ? "исправления " + st.get("ids") : ty == "update" ? "обновления: " + st.get("action") : ty == "message" ? truncUtf8(st.get("text"), 70) : st.get("name", st.get("check", st.get("prompt", st.get("text"))));
         s += fmt("%2d. [%s] %s: %s\r\n", n, Tr(risk == "danger" ? "ОПАСНО" : risk == "changing" ? "изменяет" : "чтение").c_str(), ty.c_str(), truncUtf8(what, 110).c_str());
     }
     return s;
@@ -259,6 +308,8 @@ void ModPlaybook(Ctx& c) {
         } else if (type == "window") {
             UiOpenWindow(pbLower(st.get("name")));
             c.info("Открыто окно «" + st.get("name") + "». Завершите работу в нём и подтвердите следующий шаг.");
+        } else if (type == "update") {
+            ok = RunUpdateStep(c, st);
         } else if (type == "check") {
             c.warn("Шаг check работает в сценариях kind=triage (мастер «Что случилось?»).");
         }

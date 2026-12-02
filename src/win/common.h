@@ -52,6 +52,9 @@ bool ReadBytes(const std::string& path, std::vector<uint8_t>& out, size_t maxByt
 std::vector<std::string> ListFiles(const std::string& dir, const std::string& pattern);  // names only
 
 std::string Stamp();    // yyyymmdd_HHMMSS
+// Где программа сейчас (для записи об аварийном завершении): короткая строка-литерал, хранится указатель.
+void CrashStep(const char* step);
+const char* CrashStepNow();
 std::string IsoNow();   // yyyy-mm-ddTHH:MM:SS
 std::string NiceNow();  // yyyy-mm-dd HH:MM:SS
 std::string FileTimeStr(unsigned long long ft);

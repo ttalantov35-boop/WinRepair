@@ -3,6 +3,7 @@
 #include <iostream>
 #include <sstream>
 #include "../src/core/i18n.h"
+#include "../src/core/rescue_guide.h"
 using namespace wr;
 static int fails = 0;
 #define CHECK_EQ(a, b) do { std::string _a = (a), _b = (b); if (_a != _b) { std::cout << "FAIL: [" << _a << "] != [" << _b << "]\n"; ++fails; } } while (0)
@@ -20,6 +21,13 @@ int main() {
     CHECK_EQ(d.tr("ПРОБЛЕМА: Том C: заблокирован BitLocker"), d.tr("ПРОБЛЕМА: Том C: заблокирован BitLocker"));
     CHECK_EQ(d.tr("Неведомая русская фраза без перевода"), "Неведомая русская фраза без перевода");
     CHECK_EQ(d.tr("plain ascii"), "plain ascii");
+    {   // every text of the data-rescue guide has a translation
+        int k = 0;
+        const guide::Situation* g = guide::Situations(k);
+        auto has = [&](const char* r) { if (r && d.tr(r) == r) { std::cout << "FAIL: no translation: " << r << "\n"; ++fails; } };
+        for (int i = 0; i < k; ++i) { has(g[i].title); has(g[i].what); has(g[i].dont); has(g[i].label1); has(g[i].label2); }
+        has(guide::GoldenRule());
+    }
     if (n < 1000) { std::cout << "FAIL: dictionary too small\n"; ++fails; }
     std::cout << (fails ? "LANG TESTS FAILED\n" : "LANG TESTS PASSED\n");
     return fails ? 1 : 0;

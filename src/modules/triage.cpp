@@ -4,6 +4,9 @@
 #include "winre.h"
 #include "autoruns.h"
 #include "playbook.h"
+#include "profiles.h"
+#include "updates.h"
+#include "sysrepair.h"
 #include "../ui_tools.h"   // UiConfirm
 
 #include <cfgmgr32.h>
@@ -26,12 +29,19 @@ const char* kSymptoms[] = {
     "Нет сети / интернета",
     "Тормозит, зависает, перезагружается сам",
     "Обновления не ставятся / откат изменений",
+    "Вход во временный профиль / «Служба профилей пользователей препятствует входу»",
+    "Не открывается «Пуск», панель задач, поиск или «Параметры»",
+    "Не печатает / служба печати останавливается",
 };
 
 TAct ACat(int no, const std::string& l) { TAct a; a.k = TAct::Catalog; a.no = no; a.label = l; return a; }
 TAct AFix(std::vector<int> ids, const std::string& l) { TAct a; a.k = TAct::Fixes; a.ids = ids; a.label = l; return a; }
 TAct AWin(const std::string& n, const std::string& l) { TAct a; a.k = TAct::Window; a.name = n; a.label = l; return a; }
 TAct AMod(const std::string& n, const std::string& l) { TAct a; a.k = TAct::Module; a.name = n; a.label = l; return a; }
+TAct APlay(const std::string& id, const std::string& l) { TAct a; a.k = TAct::Playbook; a.name = id; a.label = l; return a; }
+// Встроенный сценарий «Не загружается после обновления» (Playbooks/repair-after-update.wrp).
+const char* kAfterUpdate = "repair-after-update";
+const char* kAfterUpdateLabel = "Сценарий «Не загружается после обновления» (5 шагов)…";
 
 void AddF(Ctx& c, Sev s, const std::string& title, const std::string& detail, const TAct& a = TAct()) {
     Finding f;
@@ -46,6 +56,7 @@ TAct ActionForCategory(const std::string& cat) {
     if (cat == "memory" || cat == "memory_or_driver") return AMod("memory", "Проверить память (SMBIOS/диагностика), затем драйверы");
     if (cat == "hardware") return AMod("disk", "Проверить диски (SMART), затем память и температуры");
     if (cat == "disk" || cat == "filesystem" || cat == "driver_or_disk") return ACat(64, "chkdsk /scan на томе ОС и проверка SMART");
+    if (cat == "update_boot") return APlay(kAfterUpdate, kAfterUpdateLabel);   // 0xED, 0xc0430001 — часто после обновления
     if (cat == "boot") return AWin("bcd", "Проверить BCD и режим контроллера диска (SATA/VMD)");
     if (cat == "os_integrity" || cat == "registry" || cat == "os_or_driver") return AMod("integrity", "Проверка целостности (DISM/SFC без изменений)");
     if (cat == "gpu") return ACat(42, "Список драйверов; обновить/откатить драйвер GPU");
@@ -168,6 +179,26 @@ void PBoot(Ctx& c) {
     else AddF(c, Sev::Info, fmt("BCD: найдено записей Windows — %d", loaders), store);
 }
 
+// Профили пользователей: временный профиль (.bak), неверный путь, повреждённый NTUSER.DAT (core/profilecheck.h).
+void PProfiles(Ctx& c) {
+    if (!c.target.valid) return;
+    std::vector<ProfileRow> rows;
+    std::string err;
+    if (!ProfilesScan(c.target, rows, err)) { AddF(c, Sev::Warn, "Профили пользователей не прочитаны", err); return; }
+    int bad = 0, users = 0, orphans = 0;
+    for (const auto& r : rows) {
+        if (r.orphan) { ++orphans; continue; }
+        ++users;
+        if (r.diag.sev == 0) continue;
+        ++bad;
+        std::string first = r.diag.problems.empty() ? std::string("есть замечания") : r.diag.problems[0];
+        std::string detail = r.diag.fix != ProfFix::None ? r.diag.fixPlan : r.diag.advice;
+        AddF(c, r.diag.sev >= 2 ? Sev::Bad : Sev::Warn, "Профиль «" + r.name + "»: " + first, detail, AWin("profiles", "Открыть «Профили пользователей» и исправить"));
+    }
+    if (orphans) AddF(c, Sev::Info, fmt("Папок профилей без записи в реестре: %d", orphans), "Обычно это старый профиль после переименования папки или пересоздания — из него можно перенести документы.", AWin("profiles", "Профили пользователей"));
+    if (!bad) AddF(c, Sev::Info, fmt("Профили пользователей: %d, явных проблем нет", users), "Если вход всё равно идёт во временный профиль — проверьте права папки профиля и свободное место на диске.", AWin("profiles", "Профили пользователей"));
+}
+
 void PHives(Ctx& c) {
     if (!c.target.valid) return;
     RegCtx rc;
@@ -231,6 +262,63 @@ void PSpace(Ctx& c) {
     if (gb < 2) AddF(c, Sev::Bad, fmt("На %s почти нет места: %.1f ГБ", c.target.root.c_str(), gb), "Обновления и загрузка могут падать.", AFix({11, 10}, "Очистить временные файлы и кэш обновлений"));
     else if (gb < 8) AddF(c, Sev::Warn, fmt("Мало места на %s: %.1f ГБ", c.target.root.c_str(), gb), "", AFix({11}, "Очистить временные файлы"));
     else AddF(c, Sev::Info, fmt("Свободного места на %s достаточно: %.1f ГБ", c.target.root.c_str(), gb), "");
+}
+
+// Раздел EFI: мало места — обновление откатывается с 0x800f0922 на 35–36 %.
+void PEsp(Ctx& c) {
+    if (!c.target.valid) return;
+    auto v = EspFind(c.target);
+    if (v.empty()) return;
+    const EspVolume& e = v[0];
+    int lvl = sysrep::EspSpaceLevel(e.free);
+    std::string sz = fmtBytes(e.free) + " из " + fmtBytes(e.total);
+    if (lvl == 2) AddF(c, Sev::Bad, "Мало места на разделе EFI: свободно " + sz, "Обновления Windows откатываются с ошибкой 0x800f0922 на 35–36 % («Отмена изменений»). Перенесите файлы производителя и старые загрузчики в копию или включите обходной путь Microsoft (EspPaddingPercent).", AWin("sysrepair-esp", "Раздел EFI…"));
+    else if (lvl == 1) AddF(c, Sev::Warn, "Раздел EFI заполнен почти до предела: свободно " + sz, "Следующее обновление может откатиться с ошибкой 0x800f0922.", AWin("sysrepair-esp", "Раздел EFI…"));
+    else AddF(c, Sev::Info, "Раздел EFI: свободно " + sz, "");
+}
+
+// Проверка памяти Windows: результат из журнала System (MemoryDiagnostics-Results).
+void PMemTest(Ctx& c) {
+    if (!c.target.valid) return;
+    MemDiagInfo m = MemDiagScan(c.target, nullptr);
+    for (const auto& r : m.rows) {
+        if (r.verdict < 0) { AddF(c, Sev::Bad, "Проверка памяти Windows нашла ошибки (" + r.time + ")", "Синие экраны, зависания и порча файлов — из-за неисправной памяти. Проверьте модули по одному и замените неисправный; до этого DISM, SFC и переустановка не помогут.", AWin("sysrepair-mem", "Проверка памяти Windows…")); return; }
+        if (r.verdict > 0) { AddF(c, Sev::Info, "Проверка памяти Windows: ошибок нет (" + r.time + ")", "Обычная проверка находит не всё: при повторяющихся синих экранах запустите расширенную (F1 во время проверки).", AWin("sysrepair-mem", "Проверка памяти Windows…")); return; }
+    }
+    AddF(c, Sev::Info, "Проверка памяти Windows не проводилась", "При синих экранах с разными кодами, зависаниях и самопроизвольных перезагрузках сначала проверьте память.", AWin("sysrepair-mem", "Запланировать проверку памяти"));
+}
+
+// Оболочка: Проводник, перезапуск после сбоя, подмена Winlogon\Shell.
+void PShell(Ctx& c) {
+    if (!c.target.valid) return;
+    ShellInfo s = ShellScan(c.target);
+    TAct act = AWin("sysrepair-shell", "Пуск и панель задач…");
+    if (!s.usable) { AddF(c, Sev::Warn, "Пуск и панель задач исправляются только в работающей Windows", "Загрузите эту Windows (при необходимости в безопасном режиме) и запустите WinRepair в ней.", act); return; }
+    if (!s.explorer) AddF(c, Sev::Bad, "Проводник (explorer.exe) не запущен", "Нет панели задач и рабочего стола. Перезапустите Проводник.", act);
+    if (s.autoRestart == 0) AddF(c, Sev::Bad, "Выключен перезапуск оболочки после сбоя (AutoRestartShell = 0)", "После падения Проводника панель задач не появится сама.", act);
+    if (!s.shell.empty() && toLowerUtf8(trim(s.shell)) != "explorer.exe") AddF(c, Sev::Bad, "Подменена оболочка входа: " + s.shell, "Частый след вирусов.", AFix({1}, "Сброс Winlogon: Shell и Userinit"));
+    AddF(c, Sev::Warn, "Если «Пуск», поиск или «Параметры» не открываются", "По порядку: перезапуск Проводника → перерегистрация «Пуска», панели задач и «Параметров» → DISM + SFC.", act);
+}
+
+// Печать: служба, зависшие задания, сторонние и отсутствующие модули печати.
+void PPrint(Ctx& c) {
+    if (!c.target.valid) return;
+    PrintInfo p;
+    std::string err;
+    TAct act = AWin("sysrepair-print", "Печать…");
+    if (!PrintScan(c.target, p, err)) { AddF(c, Sev::Warn, "Настройки печати не прочитаны", err); return; }
+    if (p.spoolerStart == 4) AddF(c, Sev::Bad, "Служба печати (Spooler) отключена", "Печать не работает. Включите службу: «Службы и драйверы» → Spooler → «Тип запуска…» (стандарт — «Авто»).", AWin("services", "Службы и драйверы"));
+    else if (p.spoolerState == SERVICE_STOPPED) AddF(c, Sev::Warn, "Служба печати остановлена", "Если она останавливается сразу после запуска — виноват сторонний модуль печати или зависшее задание.", act);
+    if (p.jobs) AddF(c, Sev::Warn, fmt("В очереди печати заданий: %zu", p.jobs), "Зависшее задание блокирует всю печать — очистите очередь.", act);
+    std::string miss, third;
+    for (const auto& m : p.mods) {
+        if (m.disabled) continue;
+        if (m.missing) miss += (miss.empty() ? "" : ", ") + m.name;
+        else if (!m.microsoft) third += (third.empty() ? "" : ", ") + m.name;
+    }
+    if (!miss.empty()) AddF(c, Sev::Bad, "Модули печати без файла: " + miss, "Служба печати падает при загрузке такого модуля. Отключите его (с возвратом).", act);
+    if (!third.empty()) AddF(c, Sev::Warn, "Сторонние модули печати: " + third, "Если служба печати падает — отключите их по одному.", act);
+    if (miss.empty() && third.empty() && !p.jobs && p.spoolerStart != 4) AddF(c, Sev::Info, fmt("Печать: служба и модули в порядке, принтеров: %zu", p.printers.size()), "Дальше проверьте драйвер принтера и подключение.", act);
 }
 
 void PWinRE(Ctx& c) {
@@ -393,6 +481,45 @@ void CheckSvc(Ctx& c, std::initializer_list<const char*> names, const std::strin
     else AddF(c, Sev::Info, "Ключевые службы (" + what + ") не отключены", "");
 }
 void PSvcNet(Ctx& c) { CheckSvc(c, {"Dnscache", "Dhcp", "NlaSvc", "nsi", "netprofm", "Netman", "LanmanWorkstation"}, "сеть"); }
+// Недавно установленное обновление и ошибки установки (окно «Обновления Windows»).
+void PUpdates(Ctx& c) {
+    if (!c.target.valid) return;
+    std::vector<UpdPkg> pk;
+    std::string err;
+    bool noBoot = c.opt.symptom == 0, recent = false;   // симптом «Windows не загружается» → предлагаем сценарий из 5 шагов
+    if (UpdatesScan(c.target, pk, err)) {
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        unsigned long long t = ((unsigned long long)now.dwHighDateTime << 32) | now.dwLowDateTime;
+        for (const auto& p : pk) {
+            if (!p.removable || !(p.kind == UpdKind::Lcu || p.kind == UpdKind::Kb || p.kind == UpdKind::DotNet) || !p.installed) continue;
+            if (p.installed + 14ULL * 864000000000ULL >= t) {
+                recent = true;
+                AddF(c, noBoot ? Sev::Bad : Sev::Warn, "Недавно установлено обновление " + (p.kb.empty() ? p.name : p.kb) + " (" + FileTimeStr(p.installed) + ")",
+                     noBoot ? "Если Windows перестала загружаться после этой даты — сценарий проверит BitLocker, удалит это обновление, отменит отложенные операции, проверит BCD и раздел EFI и поставит паузу обновлений."
+                            : "Если проблема началась после этой даты — удалите это обновление (из WinPE/WinRE, если Windows не загружается) и поставьте паузу обновлений.",
+                     noBoot ? APlay(kAfterUpdate, kAfterUpdateLabel) : AWin("updates", "Открыть «Обновления Windows» и удалить последнее обновление"));
+            }
+            break;   // только самое новое
+        }
+    }
+    if (noBoot && !recent)
+        AddF(c, Sev::Info, "Не загружается после обновления? Сценарий из 5 шагов",
+             "BitLocker и ключ восстановления → удалить последнее обновление → отменить отложенные операции → проверить BCD и раздел EFI → пауза обновлений. Подходит и при 0xc0430001, UNMOUNTABLE_BOOT_VOLUME, цикле «Отмена изменений».",
+             APlay(kAfterUpdate, kAfterUpdateLabel));
+    std::vector<UpdEvent> ev;
+    if (UpdatesHistory(c.target, 30, ev, err)) {
+        int fails = 0;
+        std::string code;
+        for (const auto& e : ev) if (!e.ok) { ++fails; if (code.empty()) code = e.code; }
+        if (fails) {
+            std::string m = ExplainWuCode(code, CurrentLang() == Lang::EN);
+            AddF(c, Sev::Warn, fmt("Ошибок установки обновлений за 30 дн.: %d (последний код %s)", fails, code.empty() ? "—" : code.c_str()),
+                 m.empty() ? std::string("Расшифровка кодов — в окне «Обновления Windows».") : m, AWin("updates", "Обновления Windows: журнал установки"));
+        }
+    }
+}
+
 void PSvcUpd(Ctx& c) { CheckSvc(c, {"wuauserv", "BITS", "CryptSvc", "TrustedInstaller", "msiserver", "Winmgmt", "RpcSs"}, "обновления"); }
 
 void PNetwork(Ctx& c) {
@@ -413,7 +540,7 @@ void PNetwork(Ctx& c) {
 struct PEntry { const char* name; void (*fn)(Ctx&); };
 const PEntry kProbeTable[] = {{"target", PTarget}, {"bitlocker", PBitlocker}, {"disks", PDisks}, {"nodriver", PNoDriver}, {"devices", PDevices}, {"boot", PBoot},
                               {"hives", PHives}, {"pending", PPending}, {"cbs", PCbs}, {"space", PSpace}, {"winre", PWinRE}, {"dumps", PDumps}, {"events", PEvents},
-                              {"persistence", PPersistence}, {"policies", PPolicies}, {"svcnet", PSvcNet}, {"svcupd", PSvcUpd}, {"network", PNetwork}};
+                              {"persistence", PPersistence}, {"policies", PPolicies}, {"svcnet", PSvcNet}, {"svcupd", PSvcUpd}, {"network", PNetwork}, {"profiles", PProfiles}, {"updates", PUpdates}, {"esp", PEsp}, {"memtest", PMemTest}, {"shell", PShell}, {"print", PPrint}};
 
 std::map<std::string, std::string> TriageVars(const Ctx& c) {
     std::map<std::string, std::string> v;
@@ -542,13 +669,16 @@ typedef void (*Probe)(Ctx&);
 
 std::vector<Probe> ProbesFor(int s) {
     switch (s) {
-        case 0: return {PTarget, PBitlocker, PDisks, PNoDriver, PBoot, PHives, PPending, PDumps, PCbs, PSpace, PWinRE};
-        case 1: return {PTarget, PDumps, PEvents, PDevices, PDisks, PPending, PCbs};
+        case 0: return {PTarget, PBitlocker, PDisks, PNoDriver, PBoot, PEsp, PHives, PPending, PUpdates, PDumps, PCbs, PSpace, PWinRE};
+        case 1: return {PTarget, PDumps, PMemTest, PEvents, PDevices, PDisks, PPending, PCbs};
         case 2: return {PBitlocker, PDisks, PNoDriver, PTarget};
         case 3: return {PTarget, PPersistence, PPolicies, PEvents};
         case 4: return {PTarget, PNetwork, PPolicies, PSvcNet, PNoDriver, PDevices};
-        case 5: return {PTarget, PDisks, PEvents, PPersistence, PSpace, PDevices};
-        default: return {PTarget, PPending, PCbs, PSvcUpd, PSpace, PWinRE, PEvents};
+        case 5: return {PTarget, PDisks, PMemTest, PEvents, PPersistence, PSpace, PDevices};
+        case 7: return {PTarget, PProfiles, PSpace, PDisks, PEvents};
+        case 8: return {PTarget, PShell, PSpace, PCbs, PPending};
+        case 9: return {PTarget, PPrint};
+        default: return {PTarget, PPending, PUpdates, PCbs, PSvcUpd, PSpace, PEsp, PWinRE, PEvents};
     }
 }
 

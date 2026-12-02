@@ -238,8 +238,8 @@ void FxIcons(Ctx& c) {
 void FxPending(Ctx& c) {
     if (!c.needTarget()) return;
     if (c.target.online) { c.warn("Для работающей ОС отмена отложенных операций недоступна из этой программы (используйте WinRE/WinPE)."); return; }
-    std::string scratch = c.sub("scratch");
-    scratch.pop_back();
+    std::string scratch = c.dismScratch();
+    Hives().unloadVolume(std::string(1, (char)toupper((unsigned char)c.target.letter())));   // DISM /Image загружает кусты сам
     c.run("DISM /RevertPendingActions", "\"" + SysTool("dism.exe") + "\" /Image:" + c.target.root + " /Cleanup-Image /RevertPendingActions /ScratchDir:\"" + scratch + "\"");
     RenameBak(c, c.target.winDir + "\\WinSxS\\pending.xml");
     c.ok("Отложенные операции обработаны. Загрузите Windows и проверьте целостность.");

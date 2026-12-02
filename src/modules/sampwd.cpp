@@ -3,6 +3,7 @@
 // структуры V/F проверяются по размеру и RID; новый пароль не задаётся и в журнал не пишется.
 #include "sampwd.h"
 #include "../win/offreg.h"
+#include "../core/samalias.h"
 
 #include <algorithm>
 #include <cctype>
@@ -18,6 +19,7 @@ constexpr size_t F_ACB = 0x38;  // WORD  — биты управления уч�
 constexpr uint16_t ACB_DISABLED = 0x0001;
 constexpr uint16_t ACB_PWNOTREQ = 0x0004;
 constexpr uint16_t ACB_AUTOLOCK = 0x0400;
+constexpr uint16_t ACB_PWNOEXP = 0x0200;
 
 // --- значение V (заголовок — записи {offset,len,...}; данные начинаются с 0xCC) ---
 constexpr size_t V_DATA   = 0xCC;
@@ -119,6 +121,7 @@ bool SamListAccounts(const Target& t, std::vector<SamAccount>& out, std::string&
             a.disabled = (acb & ACB_DISABLED) != 0;
             a.locked = (acb & ACB_AUTOLOCK) != 0;
             a.pwdNotReq = (acb & ACB_PWNOTREQ) != 0;
+            a.pwdNoExpire = (acb & ACB_PWNOEXP) != 0;
         }
         a.microsoft = LooksMicrosoft(users, s);
         if (!a.name.empty()) out.push_back(a);
@@ -168,6 +171,7 @@ bool SamApply(Ctx& c, unsigned rid, SamOp op, std::string& err) {
     bool wantBlank = (op == SamOp::Blank || op == SamOp::BlankEnableUnlock);
     bool wantEnable = (op == SamOp::Enable || op == SamOp::BlankEnableUnlock);
     bool wantUnlock = (op == SamOp::Unlock || op == SamOp::BlankEnableUnlock);
+    bool wantDisable = (op == SamOp::Disable);
 
     bool vChanged = false, fChanged = false;
 
@@ -186,8 +190,9 @@ bool SamApply(Ctx& c, unsigned rid, SamOp op, std::string& err) {
         if (wantBlank) na |= ACB_PWNOTREQ;       // пароль не требуется
         if (wantEnable) na &= (uint16_t)~ACB_DISABLED;
         if (wantUnlock) na &= (uint16_t)~ACB_AUTOLOCK;
+        if (wantDisable) na |= ACB_DISABLED;
         if (na != acb) { wr16(vf.data, F_ACB, na); fChanged = true; }
-    } else if (wantEnable || wantUnlock) {
+    } else if (wantEnable || wantUnlock || wantDisable) {
         RegCloseKey(uk); RegCloseKey(sam);
         err = "Значение F учётной записи не найдено или слишком мало — изменение состояния отменено.";
         return false;
@@ -215,10 +220,33 @@ bool SamApply(Ctx& c, unsigned rid, SamOp op, std::string& err) {
     if (wantBlank) add("пароль снят");
     if (wantEnable) add("включена");
     if (wantUnlock) add("разблокирована");
+    if (wantDisable) add("отключена");
 
     AuditChange(fmt("Учётная запись «%s» (RID %u): %s (SAM тома %c:, копия куста сохранена; новый пароль не задаётся).",
                     name.c_str(), rid, act.c_str(), (char)toupper((unsigned char)t.letter())));
-    c.ok("Готово: «" + name + "» — " + act + ". Войдите " + (wantBlank ? "с пустым паролем (поле пароля оставьте пустым)." : "в учётную запись."));
+    if (wantDisable) c.ok("Готово: «" + name + "» — " + act + ".");
+    else c.ok("Готово: «" + name + "» — " + act + ". Войдите " + (wantBlank ? "с пустым паролем (поле пароля оставьте пустым)." : "в учётную запись."));
+    return true;
+}
+
+bool SamAdminRids(const Target& t, std::vector<unsigned>& rids, std::vector<std::string>& others, std::string& err) {
+    rids.clear();
+    others.clear();
+    if (t.online) { err = "Только для офлайн-Windows."; return false; }
+    std::string mount;
+    if (!LoadSam(t, mount, err)) return false;
+    HKEY sam = Hives().open(mount, KEY_READ);
+    if (!sam) { err = "Не удалось открыть загруженный куст SAM."; return false; }
+    RegVal av, cv;
+    bool haveV = QueryVal(sam, "SAM\\Domains\\Account", "V", av);
+    bool haveC = QueryVal(sam, "SAM\\Domains\\Builtin\\Aliases\\00000220", "C", cv);
+    RegCloseKey(sam);
+    if (!haveC) { err = "В SAM не найдена группа «Администраторы»."; return false; }
+    std::string dom = haveV ? SamDomainSid(av.data) : std::string();
+    for (const auto& s : SamAliasMembers(cv.data)) {
+        unsigned r = SamLocalRid(s, dom);
+        if (r) rids.push_back(r); else others.push_back(s);
+    }
     return true;
 }
 

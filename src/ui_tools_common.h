@@ -303,8 +303,24 @@ struct FormField {
     // L"Образ ISO (*.iso)|*.iso|Все файлы (*.*)|*.*|"; пусто — все файлы.
     bool browseFile = false;
     std::wstring browseFilter;
+    // Выбор пути из меню (kind 0): кнопка «Выбрать…» справа и правый клик по полю открывают меню:
+    // «Выбрать папку…», «Выбрать файл…» (только для 1), диски компьютера (для 1 — ещё их папки Users),
+    // «Вырезать / Копировать / Вставить / Выделить всё». 0 — нет, 1 — папка или файл, 2 — только папка (без CD/DVD).
+    int pickMenu = 0;
+    // Только для оформленной формы (FormStyle::big): цвет подписи — 0 синий, 1 оранжевый (сюда пишется), 2 зелёный;
+    // emphasis — поле крупным жирным шрифтом (главный выбор).
+    int tone = 0;
+    bool emphasis = false;
 };
 bool FormDialog(HWND owner, const std::wstring& title, std::vector<FormField>& fields);
+// Оформленная форма (как окно «Найти удалённые файлы»): крупные цветные подписи, крупный шрифт полей,
+// цветная плашка-подсказка сверху и цветные кнопки. Остальные окна пользуются обычной формой выше.
+struct FormStyle {
+    bool big = false;
+    std::wstring note;     // плашка сверху (зелёная): главное правило окна
+    std::wstring okText;   // надпись кнопки OK ("" — «OK»)
+};
+bool FormDialog(HWND owner, const std::wstring& title, std::vector<FormField>& fields, const FormStyle& style);
 
 // fill a combo with targets; returns them
 std::vector<Target> FillTargetCombo(HWND combo, bool offlineOnly);
@@ -318,8 +334,10 @@ void OpenOfflineExplorerAt(const std::string& path);
 void OpenBcdManagerImpl();
 void OpenAutorunsImpl();
 void OpenFixWizardImpl();
+void FixWizardCheck(const std::vector<int>& ids);
 void OpenStorageAccessImpl();
 void OpenTriageImpl();
+void OpenTriageWithImpl(int symptom);
 void OpenPlaybooksImpl();
 void PlaybooksJobDone();
 void TriageJobDone();
@@ -330,6 +348,20 @@ void OpenPasswordToolImpl();   // снятие пароля / разблокир
 void PasswordJobDone();
 void OpenPartitionToolImpl();  // разделы диска / diskpart (ui_partition.cpp)
 void PartitionJobDone();
+void OpenUndeleteImpl();
+void UndeleteJobDone();
+void OpenProfilesToolImpl();   // профили пользователей (ui_profiles.cpp)
+void ProfilesJobDone();
+void OpenUpdatesToolImpl();    // обновления Windows (ui_updates.cpp)
+void UpdatesJobDone();
+void ServicesJobDone();
+void OpenSysRepairToolImpl(int tab);   // ремонт системы (ui_sysrepair.cpp)
+void SysRepairJobDone();
+void OpenChangedImpl();   // «Изменено WinRepair» (ui_changed.cpp)
+void ChangedJobDone();
+void OpenAccountsToolImpl();   // учётные записи (ui_accounts.cpp)
+void AccountsJobDone();
+void OpenSysInfoToolImpl();    // сведения о системе (ui_sysinfo.cpp)
 void WinReJobDone();
 void StorageJobDone();
 void BcdJobDone();

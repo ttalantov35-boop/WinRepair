@@ -98,6 +98,7 @@ public:
     void detail(const std::string& m) const { Logger::I().logFile(Lvl::Info, m); }   // подробность: только в лог-файл
     ProcResult run(const std::string& title, const std::string& cmd, int timeoutSec = 0, const std::string& input = "") const;
     std::string sub(const std::string& name) const;  // creates outDir\name\ and returns it
+    std::string dismScratch() const;                 // папка /ScratchDir для DISM /Image (без завершающей черты); в WinPE — на диске цели
     bool needTarget() const;                          // logs an error if no target selected
     bool preflight(bool needAdmin, double minFreeGB) const;
     void saveText(const std::string& file, const std::string& text) const;

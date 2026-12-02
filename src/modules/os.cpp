@@ -22,9 +22,7 @@ std::string DismBase(const Ctx& c) {
 
 std::string Scratch(const Ctx& c) {
     if (c.target.online) return "";
-    std::string d = c.sub("scratch");
-    d.pop_back();  // no trailing backslash inside quotes
-    return " /ScratchDir:\"" + d + "\"";
+    return " /ScratchDir:\"" + c.dismScratch() + "\"";
 }
 
 std::string SfcArgs(const Ctx& c, const char* mode) {

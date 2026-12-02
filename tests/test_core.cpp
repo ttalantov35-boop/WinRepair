@@ -11,6 +11,10 @@
 #include "../src/core/playbook_parse.h"
 #include "../src/core/i18n.h"
 #include "../src/core/sha256.h"
+#include "../src/core/profilecheck.h"
+#include "../src/core/wucodes.h"
+#include "../src/core/samalias.h"
+#include "../src/core/edid.h"
 using namespace wr;
 
 static int fails = 0;
@@ -47,6 +51,24 @@ int main() {
     CHECK(parseHexCode("0x00000133 (0x0000000000000001, 0x2)", code) && code == 0x133);
     CHECK(fieldValue("BUGCHECK_CODE:  133\nMODULE_NAME: nvlddmkm\n", "MODULE_NAME:") == "nvlddmkm");
     CHECK(bsodByCode(0x133) && std::string(bsodByCode(0x133)->name) == "DPC_WATCHDOG_VIOLATION");
+    // загрузка после обновления: оба кода ведут к сценарию repair-after-update
+    CHECK(bsodByCode(0xED) && std::string(bsodByCode(0xED)->name) == "UNMOUNTABLE_BOOT_VOLUME" && std::string(bsodByCode(0xED)->category) == "update_boot");
+    CHECK(bsodByCode(0xC0430001) && std::string(bsodByCode(0xC0430001)->category) == "update_boot");
+    CHECK(bsodByCode(0x100000ED) == bsodByCode(0xED));
+    {   // шаг type=update: известные действия проходят, неизвестное и неверные дни — ошибка
+        Playbook pb;
+        std::vector<std::string> e;
+        parsePlaybook("[playbook]\nid = t\ntitle = T\n[step]\ntype = update\naction = remove-latest\n[step]\ntype = update\naction = pause\ndays = 7\n[step]\ntype = update\naction = revert-pending\n", pb, e);
+        CHECK(pb.valid && e.empty());
+        Playbook pb2;
+        std::vector<std::string> e2;
+        parsePlaybook("[playbook]\nid = t\ntitle = T\n[step]\ntype = update\naction = wipe\n[step]\ntype = update\naction = pause\ndays = 90\n", pb2, e2);
+        CHECK(!pb2.valid && e2.size() == 2);
+        Playbook pb3;
+        std::vector<std::string> e3;
+        parsePlaybook("[playbook]\nid = t\ntitle = T\nkind = triage\n[step]\ntype = update\naction = pause\n", pb3, e3);
+        CHECK(!pb3.valid);
+    }
     CHECK(truncUtf8("привет", 3) == "п");
 
     // --- SMBIOS: type0 + type17 (one DDR4 module 16GB, 3200) + type127
@@ -177,6 +199,146 @@ int main() {
     CHECK(utf8CompletePrefix("ab\xD0", 3) == 2);
     CHECK(utf8CompletePrefix("ab\xD0\xA1", 4) == 4);
     CHECK(utf8CompletePrefix("a\xE2\x82", 3) == 1);
+
+    // --- profiles: regf header + ProfileList analysis
+    {
+        std::vector<uint8_t> h(4096, 0);
+        memcpy(h.data(), "regf", 4);
+        h[4] = 7; h[8] = 7;
+        uint32_t ck = RegfChecksum(h.data());
+        for (int i = 0; i < 4; ++i) h[0x1FC + i] = (uint8_t)(ck >> (8 * i));
+        CHECK(CheckRegfHeader(h.data(), h.size()) == HiveHdr::Ok);
+        h[8] = 6;   // sequence numbers differ; recompute checksum
+        ck = RegfChecksum(h.data());
+        for (int i = 0; i < 4; ++i) h[0x1FC + i] = (uint8_t)(ck >> (8 * i));
+        CHECK(CheckRegfHeader(h.data(), h.size()) == HiveHdr::Dirty);
+        h[0x30] ^= 0x55;   // payload change without checksum update
+        CHECK(CheckRegfHeader(h.data(), h.size()) == HiveHdr::BadChecksum);
+        h[0] = 'x';
+        CHECK(CheckRegfHeader(h.data(), h.size()) == HiveHdr::BadSignature);
+        CHECK(CheckRegfHeader(h.data(), 100) == HiveHdr::Short);
+        CHECK(CheckRegfHeader(h.data(), 0) == HiveHdr::Empty);
+    }
+    CHECK(IsBakKey("S-1-5-21-1-2-3-1001.bak") && IsBakKey("S-1-5-21-1-2-3-1001.BAK") && !IsBakKey("S-1-5-21-1-2-3-1001"));
+    CHECK(BaseSid("S-1-5-21-1-2-3-1001.bak") == "S-1-5-21-1-2-3-1001");
+    CHECK(IsUserSid("S-1-5-21-1-2-3-1001") && IsUserSid("S-1-12-1-5-6") && !IsUserSid("S-1-5-18"));
+    CHECK(IsTempPath("C:\\Users\\TEMP") && IsTempPath("C:\\Users\\TEMP.PC-01.001") && !IsTempPath("C:\\Users\\Temperance"));
+    CHECK(MapProfilePath("C:\\Users\\bob", 'D', false) == "D:\\Users\\bob");
+    CHECK(MapProfilePath("C:\\Users\\bob", 'D', true) == "C:\\Users\\bob");
+    CHECK(MapProfilePath("%SystemDrive%\\Users\\bob", 'E', false) == "E:\\Users\\bob");
+    CHECK(ParentPath("C:\\Users\\bob\\") == "C:\\Users" && LastComponent("C:\\Users\\bob\\") == "bob");
+    {
+        auto mk = [](const char* key, const char* path, bool folder, HiveHdr nt) {
+            ProfileEntry e; e.present = true; e.key = key; e.imagePath = path; e.localPath = path; e.folderExists = folder; e.ntuser = nt; return e;
+        };
+        ProfileEntry none;
+        // classic temp profile: SID -> TEMP, SID.bak -> real folder
+        ProfileDiag d = AnalyzeProfile(mk("S-1-5-21-9-1001", "C:\\Users\\TEMP", true, HiveHdr::Locked), mk("S-1-5-21-9-1001.bak", "C:\\Users\\bob", true, HiveHdr::Ok), false);
+        CHECK(d.sev == 2 && d.fix == ProfFix::KeepBak);
+        // main real, bak stale TEMP
+        d = AnalyzeProfile(mk("S-1-5-21-9-1001", "C:\\Users\\bob", true, HiveHdr::Ok), mk("S-1-5-21-9-1001.bak", "C:\\Users\\TEMP", false, HiveHdr::Missing), false);
+        CHECK(d.fix == ProfFix::KeepMain);
+        // only .bak
+        d = AnalyzeProfile(none, mk("S-1-5-21-9-1001.bak", "C:\\Users\\bob", true, HiveHdr::Dirty), false);
+        CHECK(d.fix == ProfFix::RenameBak && d.sev == 2);
+        // healthy
+        d = AnalyzeProfile(mk("S-1-5-21-9-1001", "C:\\Users\\bob", true, HiveHdr::Ok), none, false);
+        CHECK(d.sev == 0 && d.fix == ProfFix::None && d.problems.empty());
+        // folder renamed
+        d = AnalyzeProfile(mk("S-1-5-21-9-1001", "C:\\Users\\bob", false, HiveHdr::Missing), none, false);
+        CHECK(d.sev == 2 && d.fix == ProfFix::None && !d.advice.empty());
+        // corrupt hive
+        d = AnalyzeProfile(mk("S-1-5-21-9-1001", "C:\\Users\\bob", true, HiveHdr::BadSignature), none, false);
+        CHECK(d.sev == 2 && d.advice.find("Пересоздать") != std::string::npos);
+        // stale RefCount offline -> counters reset; online -> normal
+        ProfileEntry r = mk("S-1-5-21-9-1001", "C:\\Users\\bob", true, HiveHdr::Ok); r.haveRef = true; r.refCount = 2;
+        CHECK(AnalyzeProfile(r, none, false).fix == ProfFix::ResetCounters);
+        CHECK(AnalyzeProfile(r, none, true).sev == 0);
+    }
+
+    // --- Windows Update: CBS packages, manifests, events, error codes
+    CHECK(UpdTopLevel("Package_for_RollupFix~31bf3856ad364e35~amd64~~22621.4317.1.12") && !UpdTopLevel("Package_1_for_KB5034441~31bf"));
+    CHECK(UpdKindOf("Package_for_RollupFix~31bf3856ad364e35~amd64~~22621.4317.1.12") == UpdKind::Lcu);
+    CHECK(UpdKindOf("Package_for_ServicingStack_4310~31bf3856ad364e35~amd64~~22621.4310.1.0") == UpdKind::Ssu);
+    CHECK(UpdKindOf("Package_for_DotNetRollup_481~31bf3856ad364e35~amd64~~10.0.9277.1") == UpdKind::DotNet);
+    CHECK(UpdKindOf("Package_for_KB5034441~31bf3856ad364e35~amd64~~10.0.1.0") == UpdKind::Kb);
+    CHECK(UpdKbFromName("Package_for_KB5034441~31bf3856ad364e35~amd64~~10.0.1.0") == "KB5034441");
+    CHECK(UpdKbFromName("Package_for_RollupFix~31bf3856ad364e35~amd64~~22621.4317.1.12").empty());
+    CHECK(UpdVersionFromName("Package_for_RollupFix~31bf3856ad364e35~amd64~~22621.4317.1.12") == "22621.4317.1.12");
+    {
+        std::string mum = "<?xml version=\"1.0\"?><assembly><assemblyIdentity name=\"Package_for_RollupFix\"/>"
+                          "<package identifier=\"KB5044285\" releaseType=\"Security Update\" restart=\"required\"><update name=\"x\"/></package></assembly>";
+        CHECK(XmlAttr(mum, "package", "identifier") == "KB5044285");
+        CHECK(XmlAttr(mum, "package", "releaseType") == "Security Update");
+        CHECK(XmlAttr(mum, "packageExtended", "identifier").empty());
+        CHECK(std::string(UpdReleaseTypeText("Security Update")) == "обновление безопасности");
+    }
+    {
+        std::string ev = "<Event><EventData><Data Name='errorCode'>0x800f0922</Data><Data Name='updateTitle'>2026-11 Cumulative Update (KB5044285)</Data></EventData></Event>";
+        CHECK(EventDataValue(ev, "errorCode") == "0x800f0922");
+        CHECK(EventDataValue(ev, "updateTitle") == "2026-11 Cumulative Update (KB5044285)");
+        CHECK(EventDataValue("<Data Name=\"errorCode\">0x80070002</Data>", "errorCode") == "0x80070002");
+        CHECK(EventDataValue(ev, "missing").empty());
+    }
+    CHECK(ExplainWuCode("0x800f0922").find("системном разделе") != std::string::npos);
+    CHECK(ExplainWuCode("0x800F0922", true).find("system partition") != std::string::npos);
+    CHECK(ExplainWuCode("0x12345678").empty() && ExplainWuCode("garbage").empty());
+    CHECK(std::string(CbsStateText(0x70)) == "установлен" && std::string(CbsStateText(0x50)) == "заменён более новым");
+
+    // --- SAM groups (offline, read-only)
+    {
+        auto sid = [](std::vector<uint8_t>& b, std::vector<uint32_t> sub, uint8_t auth) {
+            b.push_back(1); b.push_back((uint8_t)sub.size());
+            for (int i = 0; i < 5; ++i) b.push_back(0);
+            b.push_back(auth);
+            for (uint32_t x : sub) for (int i = 0; i < 4; ++i) b.push_back((uint8_t)(x >> (8 * i)));
+        };
+        std::vector<uint8_t> mem;
+        sid(mem, {21, 111, 222, 333, 500}, 5);
+        sid(mem, {21, 111, 222, 333, 1001}, 5);
+        sid(mem, {21, 9, 8, 7, 512}, 5);   // domain group
+        std::vector<uint8_t> c(0x34 + 20, 0);   // name etc. occupy the first 20 data bytes
+        uint32_t ofs = 20, len = (uint32_t)mem.size(), cnt = 3;
+        for (int i = 0; i < 4; ++i) { c[0x28 + i] = (uint8_t)(ofs >> (8 * i)); c[0x2C + i] = (uint8_t)(len >> (8 * i)); c[0x30 + i] = (uint8_t)(cnt >> (8 * i)); }
+        c.insert(c.end(), mem.begin(), mem.end());
+        auto m = SamAliasMembers(c);
+        CHECK(m.size() == 3 && m[0] == "S-1-5-21-111-222-333-500" && m[2] == "S-1-5-21-9-8-7-512");
+        std::vector<uint8_t> v(40, 0xAA);
+        sid(v, {21, 111, 222, 333}, 5);
+        CHECK(SamDomainSid(v) == "S-1-5-21-111-222-333");
+        CHECK(SamLocalRid(m[1], "S-1-5-21-111-222-333") == 1001 && SamLocalRid(m[2], "S-1-5-21-111-222-333") == 0);
+        CHECK(SamAliasMembers(std::vector<uint8_t>(10, 0)).empty());
+    }
+
+    // --- SMBIOS UUID / chassis, EDID
+    {
+        const uint8_t u[16] = {0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x66, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
+        CHECK(smbUuid(u) == "00112233-4455-6677-8899-AABBCCDDEEFF");
+        uint8_t z[16] = {0};
+        CHECK(smbUuid(z).empty());
+        CHECK(std::string(smbChassisName(10)) == "ноутбук" && std::string(smbChassisName(99)).empty());
+        std::vector<uint8_t> e(128, 0);
+        const uint8_t hdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+        for (int i = 0; i < 8; ++i) e[i] = hdr[i];
+        e[8] = 0x10; e[9] = 0xAC;   // DEL
+        e[10] = 0x34; e[11] = 0x12;
+        e[16] = 10; e[17] = 33;     // 2023
+        e[21] = 60; e[22] = 34;
+        e[54] = 0x02; e[55] = 0x3A; e[56] = 0x80; e[58] = 0x70; e[59] = 0x38; e[61] = 0x40;   // 1920x1080
+        uint8_t* d = e.data() + 72;
+        d[3] = 0xFC;
+        const char* nm = "DELL P2422H\n ";
+        for (int i = 0; i < 13; ++i) d[5 + i] = (uint8_t)nm[i];
+        d = e.data() + 90;
+        d[3] = 0xFF;
+        const char* sn = "ABC123\n      ";
+        for (int i = 0; i < 13; ++i) d[5 + i] = (uint8_t)sn[i];
+        EdidInfo ei = parseEdid(e);
+        CHECK(ei.ok && ei.mfr == "DEL" && ei.product == 0x1234 && ei.name == "DELL P2422H" && ei.serial == "ABC123" && ei.year == 2023);
+        CHECK(ei.hRes == 1920 && ei.vRes == 1080 && ei.diagonalIn > 27.0 && ei.diagonalIn < 27.3);
+        e[0] = 1;
+        CHECK(!parseEdid(e).ok);
+    }
 
     printf(fails ? "FAILED: %d\n" : "ALL TESTS PASSED\n", fails);
     return fails ? 1 : 0;

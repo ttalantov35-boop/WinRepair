@@ -1,5 +1,5 @@
 // "BitLocker и драйверы хранилища": unlock encrypted volumes, load / inject storage drivers (Intel VMD/RST, NVMe, RAID).
-#include "ui_tools_common.h"
+#include "ui_target.h"
 #include "modules/access.h"
 
 namespace wr {
@@ -7,10 +7,15 @@ namespace ui {
 
 namespace {
 
-enum { ID_LIST = 9001, ID_B0 = 9100, ID_INFO = 9200 };
+enum { ID_LIST = 9001, ID_B0 = 9100, ID_INFO = 9200, ID_BANNER, ID_LEGEND, ID_TLABEL, ID_TARGET, ID_CHIP, ID_TREFRESH };
 
 struct St {
-    HWND wnd = nullptr, list, info, btn[13];
+    HWND wnd = nullptr, list, info, banner, legend, bTRefresh, btn[13];
+    TargetBar tb;                 // «Целевая ОС»: для «Драйверы целевой ОС» и «Установить драйвер в офлайн-ОС»
+    std::vector<Target> targets;
+    bool rescan = false;          // после разблокировки тома / drvload — обновить список систем (появилась Windows на диске)
+    RECT cardBl{}, cardDrv{};
+    Tone infoTone = Tone::Blue;
     std::vector<BlVolume> vols;
 };
 St Q;
@@ -43,7 +48,32 @@ void Scan() {
     for (auto& v : Q.vols) if (v.locked) ++locked;
     std::wstring t = BlToolPresent() ? W(fmt("Томов: %zu, заблокировано: %d. Разблокировка нужна, если Windows на диске не находится в списке «Целевая ОС».", Q.vols.size(), locked))
                                      : std::wstring(L"manage-bde.exe не найден в этой среде (нужен компонент BitLocker в WinPE/WinRE). Используйте WinRE или образ WinPE с поддержкой BitLocker.");
-    SetWindowTextW(Q.info, t.c_str());
+    Q.infoTone = !BlToolPresent() ? Tone::Orange : locked ? Tone::Red : Tone::Green;
+    SetWindowTextW(Q.info, (L"  " + t).c_str());
+    InvalidateRect(Q.info, nullptr, TRUE);
+}
+
+// Цвет строки тома: красный — заблокирован, зелёный — доступен, серый — состояние неизвестно.
+Tone VolTone(int i) {
+    if (i < 0 || i >= (int)Q.vols.size()) return Tone::None;
+    const BlVolume& v = Q.vols[(size_t)i];
+    return v.locked ? Tone::Red : v.known ? Tone::Green : Tone::Gray;
+}
+
+// Список систем заново (главное окно пересканирует диски), выбор сохраняется, если система осталась.
+void RefreshTargets() {
+    UiRefreshTargets();
+    Target cur;
+    if (const Target* t = TbCur(Q.tb)) cur = *t;
+    Q.targets = FillTargetCombo(Q.tb.combo, false);
+    if (cur.valid)
+        for (size_t i = 0; i < Q.targets.size(); ++i)
+            if (Q.targets[i].online == cur.online && toLowerUtf8(Q.targets[i].winDir) == toLowerUtf8(cur.winDir)) SendMessageW(Q.tb.combo, CB_SETCURSEL, (WPARAM)i, 0);
+    UpdateTargetChip(Q.tb);
+}
+Target SelTarget() {
+    if (const Target* t = TbCur(Q.tb)) return *t;
+    return Target();
 }
 
 bool Busy() {
@@ -77,6 +107,7 @@ void Unlock() {
     std::string secret = kind == 2 ? trim(U(f[3].value)) : U(f[2].value);
     char L = vol[0];
     if (!Ask(L"Разблокировать том " + W(vol) + L" (способ: " + f[1].value + L").", false)) return;
+    Q.rescan = true;   // Windows на разблокированном томе появится в «Целевой ОС»
     UiStartJob("bl-unlock", "BitLocker: разблокировка " + vol, [L, kind, secret](Ctx& c) { BlUnlock(c, L, kind, secret); });
 }
 
@@ -130,6 +161,7 @@ void DrvLoad() {
     std::string inf = trim(U(f[0].value));
     if (inf.empty() || !PathExists(inf)) { MessageBoxW(Q.wnd, L"INF не найден.", L"drvload", MB_OK | MB_ICONWARNING); return; }
     if (!Ask(L"Загрузить драйвер в работающую среду:\n" + W(inf) + L"\n\nДиск, скрытый за контроллером, должен появиться (затем обновится список целевых ОС). Система целевого диска не изменяется.", false)) return;
+    Q.rescan = true;   // диск за контроллером появится — и Windows на нём в «Целевой ОС»
     UiStartJob("drvload", "drvload", [inf](Ctx& c) {
         AuditChange("drvload " + inf);
         c.run("drvload", "\"" + SysTool("drvload.exe") + "\" \"" + inf + "\"", 90);
@@ -146,6 +178,8 @@ void Inject() {
     f[0].kind = 2;
     for (auto& t : offs) f[0].options.push_back(W(t.label));
     f[0].value = f[0].options[0];
+    Target cur = SelTarget();   // выбранная в окне офлайн-Windows — первой
+    if (cur.valid && !cur.online) f[0].value = W(cur.label);
     f[1].label = L"Путь к INF или папке с драйверами";
     f[1].kind = 3;
     for (auto& p : g_infs) f[1].options.push_back(W(p));
@@ -166,8 +200,7 @@ void Inject() {
     bool rec = f[2].value == L"Да", uns = f[3].value == L"Да";
     if (!Ask(L"В образ ОС " + W(tg.label) + L" будет добавлен драйвер:\n" + W(path) + L"\n\nЭто ИЗМЕНЕНИЕ целевой Windows (нужно, например, для 0x7B после смены режима SATA/VMD).", true)) return;
     UiStartJob("addriver", "DISM /Add-Driver", [tg, path, rec, uns](Ctx& c) {
-        std::string scr = c.sub("scratch");
-        scr.pop_back();
+        std::string scr = c.dismScratch();
         std::string cmd = "\"" + SysTool("dism.exe") + "\" /Image:" + tg.root + " /Add-Driver /Driver:\"" + path + "\"" + (rec ? " /Recurse" : "") + (uns ? " /ForceUnsigned" : "") + " /ScratchDir:\"" + scr + "\"";
         AuditChange("DISM Add-Driver в " + tg.root + ": " + path);
         c.run("DISM /Add-Driver", cmd);
@@ -176,38 +209,92 @@ void Inject() {
 
 void ListDrivers() {
     if (Busy()) return;
-    Target t = UiCurrentTarget();
-    if (!t.valid) { MessageBoxW(Q.wnd, L"Выберите целевую ОС в главном окне.", L"Драйверы", MB_OK | MB_ICONINFORMATION); return; }
-    UiStartJob("getdrivers", "DISM /Get-Drivers", [](Ctx& c) {
-        std::string scr = c.sub("scratch");
-        scr.pop_back();
+    Target t = SelTarget();
+    if (!t.valid) { MessageBoxW(Q.wnd, L"Выберите целевую ОС в списке «Целевая ОС».", L"Драйверы", MB_OK | MB_ICONINFORMATION); return; }
+    UiStartJob("getdrivers", "DISM /Get-Drivers: " + t.label, [](Ctx& c) {
+        std::string scr = c.dismScratch();
         std::string cmd = "\"" + SysTool("dism.exe") + "\"" + (c.target.online ? std::string(" /Online") : " /Image:" + c.target.root + " /ScratchDir:\"" + scr + "\"") + " /Get-Drivers /all";
         ProcResult r = c.run("DISM /Get-Drivers", cmd);
         c.saveText("drivers-dism.txt", r.output);
-    });
+    }, &t);
 }
 
 void Layout() {
     RECT rc;
     GetClientRect(Q.wnd, &rc);
-    int W_ = rc.right, H = rc.bottom, m = S(8), bh = S(30);
-    int bw = (W_ - 2 * m - 2 * S(6)) / 3;
-    int blRows = 3, drvRows = 3;
-    int listH = H - 2 * m - S(24) - S(22) - (blRows + drvRows) * (bh + S(6)) - S(24);
-    Place(Q.list, m, m, W_ - 2 * m, std::max(S(100), listH));
-    int y = m + std::max(S(100), listH) + m;
-    Place(Q.info, m, y, W_ - 2 * m, S(36));
-    y += S(40);
-    for (int i = 0; i < 7; ++i) Place(Q.btn[i], m + (i % 3) * (bw + S(6)), y + (i / 3) * (bh + S(6)), bw, bh);
-    y += blRows * (bh + S(6)) + S(8);
-    for (int i = 7; i < 13; ++i) Place(Q.btn[i], m + ((i - 7) % 3) * (bw + S(6)), y + ((i - 7) / 3) * (bh + S(6)), bw, bh);
+    int W_ = rc.right, H = rc.bottom, m = S(8), bh = S(32), gap = S(6), cardH = S(30), y = m;
+    Place(Q.banner, m, y, W_ - 2 * m, S(40));
+    y += S(46);
+    int rw = S(190);
+    y = PlaceTargetBar(Q.tb, m, y, W_ - 2 * m - rw - S(8)) + S(8);
+    Place(Q.bTRefresh, W_ - m - rw, Q.tb.band.top, rw, Q.tb.band.bottom - Q.tb.band.top);
+    // ниже списка: легенда, строка состояния, 2 ряда кнопок BitLocker, заголовок драйверов, 2 ряда кнопок драйверов, «Закрыть»
+    int below = S(22) + S(36) + 2 * (bh + gap) + S(6) + cardH + S(6) + 2 * (bh + gap) + bh;
+    Q.cardBl = {m, y, W_ - m, y + cardH};
+    y += cardH + S(6);
+    int listH = std::max(S(110), H - y - below - m);
+    Place(Q.list, m, y, W_ - 2 * m, listH);
+    y += listH + S(4);
+    Place(Q.legend, m, y, W_ - 2 * m, S(18));
+    y += S(22);
+    Place(Q.info, m, y, W_ - 2 * m, S(30));
+    y += S(36);
+    int per = 4, bw = (W_ - 2 * m - (per - 1) * gap) / per;
+    for (int i = 0; i < 7; ++i) Place(Q.btn[i], m + (i % per) * (bw + gap), y + (i / per) * (bh + gap), bw, bh);
+    y += 2 * (bh + gap) + S(6);
+    Q.cardDrv = {m, y, W_ - m, y + cardH};
+    y += cardH + S(6);
+    int per2 = 3, bw2 = (W_ - 2 * m - (per2 - 1) * gap) / per2;
+    for (int i = 7; i < 12; ++i) Place(Q.btn[i], m + ((i - 7) % per2) * (bw2 + gap), y + ((i - 7) / per2) * (bh + gap), bw2, bh);
+    Place(Q.btn[12], W_ - m - S(120), H - m - bh, S(120), bh);
+    InvalidateRect(Q.wnd, nullptr, TRUE);
 }
 
 LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
         case WM_SIZE: if (Q.btn[12]) Layout(); return 0;
-        case WM_GETMINMAXINFO: { auto* mm = (MINMAXINFO*)lp; mm->ptMinTrackSize.x = S(860); mm->ptMinTrackSize.y = S(560); return 0; }
+        case WM_GETMINMAXINFO: { auto* mm = (MINMAXINFO*)lp; mm->ptMinTrackSize.x = S(940); mm->ptMinTrackSize.y = S(780); return 0; }
+        case WM_PAINT: {   // заголовки разделов окна: «BitLocker» (синий — проверка) и «Драйверы хранилища» (оранжевый — меняет систему)
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(h, &ps);
+            theme::PaintTargetPanel(dc, Q.tb.band);
+            theme::PaintCard(dc, Q.cardBl, theme::Cat::Diag, TrW(L"BitLocker — тома компьютера"), TrW(L"разблокировка ключом восстановления, паролем или файлом .bek"));
+            theme::PaintCard(dc, Q.cardDrv, theme::Cat::Repair, TrW(L"Драйверы хранилища"), TrW(L"если диск не виден: Intel VMD/RST, RAID, NVMe"));
+            EndPaint(h, &ps);
+            return 0;
+        }
+        case WM_MEASUREITEM: if (TargetBarMeasure(lp)) return TRUE; break;
+        case WM_DRAWITEM: if (TargetBarDraw(Q.tb, lp)) return TRUE; break;
+        case WM_CTLCOLORSTATIC: {
+            HDC dc = (HDC)wp;
+            HWND c = (HWND)lp;
+            if (HBRUSH b = TargetBarColor(Q.tb, dc, c)) return (LRESULT)b;
+            if (c == Q.banner) {
+                static HBRUSH yb = CreateSolidBrush(RGB(255, 247, 214));
+                SetBkColor(dc, RGB(255, 247, 214));
+                SetTextColor(dc, RGB(110, 70, 0));
+                return (LRESULT)yb;
+            }
+            if (c == Q.info) {
+                static std::map<int, HBRUSH> br;
+                COLORREF bg = theme::Mix(RGB(255, 255, 255), ToneColor(Q.infoTone), 16);
+                HBRUSH& b = br[(int)Q.infoTone];
+                if (!b) b = CreateSolidBrush(bg);
+                SetBkColor(dc, bg);
+                SetTextColor(dc, theme::Mix(ToneColor(Q.infoTone), RGB(0, 0, 0), 30));
+                return (LRESULT)b;
+            }
+            break;
+        }
+        case WM_NOTIFY: {
+            auto* nh = (NMHDR*)lp;
+            if (nh->hwndFrom == Q.list && nh->code == NM_CUSTOMDRAW) return ListToneDraw(lp, VolTone, 1, true);
+            if (nh->hwndFrom == Q.list && nh->code == NM_DBLCLK) { int i = ListView_GetNextItem(Q.list, -1, LVNI_SELECTED); if (VolTone(i) == Tone::Red) Unlock(); }
+            return 0;
+        }
         case WM_COMMAND:
+            if (LOWORD(wp) == ID_TARGET && HIWORD(wp) == CBN_SELCHANGE) { UpdateTargetChip(Q.tb); return 0; }
+            if (LOWORD(wp) == ID_TREFRESH) { if (!Busy()) { RefreshTargets(); Scan(); } return 0; }
             if (LOWORD(wp) >= ID_B0 && LOWORD(wp) < ID_B0 + 13) {
                 switch (LOWORD(wp) - ID_B0) {
                     case 0: Scan(); break;
@@ -237,24 +324,44 @@ void OpenStorageAccessImpl() {
     if (Q.wnd) { ShowWindow(Q.wnd, SW_RESTORE); SetForegroundWindow(Q.wnd); return; }
     RegisterOnce(L"WRStorage", Proc);
     Q = St();
-    Q.wnd = CreateWindowExW(0, L"WRStorage", L"Доступ к диску: BitLocker и драйверы хранилища", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, S(1000), S(720),
+    Q.wnd = CreateWindowExW(0, L"WRStorage", L"Доступ к диску: BitLocker и драйверы хранилища (F1 — справка)", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, S(1040), S(860),
                             g_ui.main, nullptr, GetModuleHandleW(nullptr), nullptr);
     HWND h = Q.wnd;
+    Q.targets.clear();
+    Q.rescan = false;
+    Q.banner = Mk(h, L"STATIC", L"  Windows на диске нет в списке «Целевая ОС»? Обычно том зашифрован BitLocker или для контроллера диска (Intel VMD/RST, RAID, NVMe) нет драйвера. Ключи и пароли в журнал не пишутся.",
+                  SS_LEFT | SS_NOPREFIX, ID_BANNER);
+    SendMessageW(Q.banner, WM_SETFONT, (WPARAM)theme::Semi(), TRUE);
     Q.list = Mk(h, WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP, ID_LIST, WS_EX_CLIENTEDGE);
-    ListView_SetExtendedListViewStyle(Q.list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+    ListView_SetExtendedListViewStyle(Q.list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
     const wchar_t* cols[] = {L"Том", L"Блокировка", L"Защита", L"Преобразование"};
-    int cw[] = {S(70), S(300), S(200), S(300)};
+    int cw[] = {S(80), S(320), S(220), S(320)};
     for (int i = 0; i < 4; ++i) { LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH; c.pszText = (LPWSTR)cols[i]; c.cx = cw[i]; ListView_InsertColumn(Q.list, i, &c); }
-    Q.info = Mk(h, L"STATIC", L"", SS_LEFT, ID_INFO);
+    Q.legend = MkLegend(h, ID_LEGEND, {{Tone::Red, L"заблокирован — нужен ключ (двойной щелчок — разблокировать)"}, {Tone::Green, L"доступен (не заблокирован)"}, {Tone::Gray, L"состояние неизвестно"}});
+    Q.info = Mk(h, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX | SS_ENDELLIPSIS, ID_INFO);
+    SendMessageW(Q.info, WM_SETFONT, (WPARAM)theme::Semi(), TRUE);
     const wchar_t* bt[] = {L"Сканировать тома", L"Разблокировать…", L"Статус тома (в журнал)", L"Защитники тома (ключи скрыты)", L"Приостановить защиту…", L"Возобновить защиту…", L"Заблокировать том…",
                            L"Устройства без драйвера (Hardware ID)", L"Найти INF драйверов хранилища…", L"Загрузить драйвер в WinPE (drvload)…", L"Установить драйвер в офлайн-ОС (DISM)…", L"Драйверы целевой ОС (DISM)", L"Закрыть"};
-    for (int i = 0; i < 13; ++i) Q.btn[i] = Mk(h, L"BUTTON", bt[i], BS_PUSHBUTTON | WS_TABSTOP, ID_B0 + i);
+    // цвет кнопки — что она делает: синий — только чтение, оранжевый — меняет, зелёный — защита, красный — опасно
+    const Tone tones[] = {Tone::Blue, Tone::Orange, Tone::Blue, Tone::Blue, Tone::Orange, Tone::Green, Tone::Red,
+                          Tone::Blue, Tone::Blue, Tone::Orange, Tone::Orange, Tone::Blue, Tone::Gray};
+    for (int i = 0; i < 13; ++i) Q.btn[i] = MkBtn(h, bt[i], ID_B0 + i, tones[i]);
+    MkTargetBar(h, Q.tb, ID_TLABEL, ID_TARGET, ID_CHIP);
+    Q.tb.list = &Q.targets;
+    Q.tb.onlineChip = L"Работающая Windows";
+    Q.targets = FillTargetCombo(Q.tb.combo, false);
+    UpdateTargetChip(Q.tb);
+    Q.bTRefresh = MkBtn(h, L"Обновить список систем", ID_TREFRESH, Tone::Gray);
     Layout();
     ShowWindow(h, SW_SHOW);
     Scan();
 }
 
-void StorageJobDone() { if (Q.wnd) Scan(); }
+void StorageJobDone() {
+    if (!Q.wnd) return;
+    if (Q.rescan) { Q.rescan = false; RefreshTargets(); }
+    Scan();
+}
 
 }  // namespace ui
 }  // namespace wr

@@ -126,5 +126,23 @@ void OpenFixWizardImpl() {
     ShowWindow(h, SW_SHOW);
 }
 
+// Отметить только указанные исправления и показать первое из них.
+void FixWizardCheck(const std::vector<int>& ids) {
+    if (!F.wnd) return;
+    const auto& all = FixList();
+    int first = -1;
+    for (size_t i = 0; i < all.size(); ++i) {
+        bool on = std::find(ids.begin(), ids.end(), all[i].id) != ids.end();
+        ListView_SetCheckState(F.list, (int)i, on);
+        if (on && first < 0) first = (int)i;
+    }
+    if (first >= 0) {
+        ListView_SetItemState(F.list, first, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(F.list, first, FALSE);
+        SetFocus(F.list);
+    }
+    ShowDesc();
+}
+
 }  // namespace ui
 }  // namespace wr

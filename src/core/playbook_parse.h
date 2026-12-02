@@ -1,5 +1,6 @@
 // Playbook (.wrp) format: INI-like, UTF-8. Sections [playbook] and any number of [step]. Pure C++ (unit-tested on any OS).
 #pragma once
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <vector>
@@ -25,7 +26,7 @@ struct Playbook {
 inline std::string pbLower(const std::string& s) { return toLowerUtf8(s); }
 
 inline bool pbKnownType(const std::string& t) {
-    static const char* k[] = {"message", "ask", "confirm", "cmd", "catalog", "fix", "module", "probe", "window", "set", "check", "cmdcheck"};
+    static const char* k[] = {"message", "ask", "confirm", "cmd", "catalog", "fix", "module", "probe", "window", "set", "check", "cmdcheck", "update"};
     for (const char* x : k) if (t == x) return true;
     return false;
 }
@@ -101,6 +102,16 @@ inline bool parsePlaybook(const std::string& text, Playbook& pb, std::vector<std
         else if (ty == "module" || ty == "probe" || ty == "window") need(s, "name");
         else if (ty == "set") need(s, "var");
         else if (ty == "check") need(s, "check");
+        else if (ty == "update") {   // обновления Windows: remove-latest | revert-pending | pause (days = 1…35)
+            need(s, "action");
+            std::string a = pbLower(s.get("action"));
+            if (!a.empty() && a != "remove-latest" && a != "revert-pending" && a != "pause")
+                errors.push_back(fmt("шаг со строки %d (type=update): action = remove-latest | revert-pending | pause", s.line));
+            if (a == "pause") {
+                int d = atoi(s.get("days", "7").c_str());
+                if (d < 1 || d > 35) errors.push_back(fmt("шаг со строки %d (type=update): days = 1…35", s.line));
+            }
+        }
         if (pb.kind == "triage" && !(ty == "probe" || ty == "check" || ty == "cmdcheck" || ty == "message"))
             errors.push_back(fmt("шаг со строки %d: в сценарии kind=triage разрешены только probe, check, cmdcheck, message", s.line));
     }

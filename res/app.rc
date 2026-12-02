@@ -13,6 +13,7 @@
 103 RCDATA "..\\Playbooks\\repair-pending-loop.wrp"
 104 RCDATA "..\\Playbooks\\repair-vmd-0x7b.wrp"
 105 RCDATA "..\\Playbooks\\symptom-slow-boot.wrp"
+106 RCDATA "..\\Playbooks\\repair-after-update.wrp"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION WR_VERSION_RC
